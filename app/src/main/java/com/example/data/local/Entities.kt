@@ -34,7 +34,8 @@ data class MediaItemEntity(
     val thumbnailFileId: Int = 0,
     val localThumbnailPath: String? = null,
     val localFilePath: String? = null,
-    val caption: String = ""
+    val caption: String = "",
+    val isFavorite: Boolean = false
 ) {
     companion object {
         fun buildId(chatId: Long, messageId: Long): String = "${chatId}_${messageId}"

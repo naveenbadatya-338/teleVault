@@ -29,7 +29,9 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -41,6 +43,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,11 +59,14 @@ import com.example.R
 import com.example.data.local.DriveFolderEntity
 import com.example.data.model.UploadStatus
 import com.example.data.model.UploadTask
+import com.example.data.telegram.LargeFileInfo
+import com.example.data.telegram.TdLibManager
 import com.example.util.Formatters
 
 @Composable
 fun UploadQueueBar(
     tasks: List<UploadTask>,
+    onCancel: (String) -> Unit,
     onRetry: (String) -> Unit,
     onDismiss: (String) -> Unit,
     onClearCompleted: () -> Unit,
@@ -79,6 +85,10 @@ fun UploadQueueBar(
         val currentTask = tasks.firstOrNull { it.status == UploadStatus.UPLOADING }
             ?: tasks.firstOrNull { it.status == UploadStatus.QUEUED }
             ?: tasks.firstOrNull()
+
+        LaunchedEffect(failedCount) {
+            if (failedCount > 0) expanded = true
+        }
 
         val overallProgress = if (tasks.isNotEmpty()) {
             tasks.sumOf { it.progress.toDouble() }.toFloat() / tasks.size.toFloat()
@@ -171,6 +181,7 @@ fun UploadQueueBar(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         tasks.forEach { task ->
+                            val isActive = task.status == UploadStatus.QUEUED || task.status == UploadStatus.UPLOADING
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically
@@ -183,8 +194,16 @@ fun UploadQueueBar(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     val subtitle = when (task.status) {
-                                        UploadStatus.QUEUED -> "Queued • ${task.targetFolderName}"
-                                        UploadStatus.UPLOADING -> "${Formatters.formatBytes(task.bytesUploaded)} / ${Formatters.formatBytes(task.totalBytes)}"
+                                        UploadStatus.QUEUED -> {
+                                            if (task.isSplitPart) "Queued • Part ${task.partIndex}/${task.partCount}"
+                                            else "Queued • ${task.targetFolderName}"
+                                        }
+                                        UploadStatus.UPLOADING -> when {
+                                            task.isStaging && task.isSplitPart -> "Preparing part ${task.partIndex}/${task.partCount} (${Formatters.formatBytes(task.totalBytes)})…"
+                                            task.isStaging -> "Preparing file (${Formatters.formatBytes(task.totalBytes)})…"
+                                            task.isSplitPart -> "Part ${task.partIndex}/${task.partCount} • ${Formatters.formatBytes(task.bytesUploaded)} / ${Formatters.formatBytes(task.totalBytes)}"
+                                            else -> "${Formatters.formatBytes(task.bytesUploaded)} / ${Formatters.formatBytes(task.totalBytes)}"
+                                        }
                                         UploadStatus.COMPLETED -> "Saved to ${task.targetFolderName}"
                                         UploadStatus.FAILED -> task.errorMessage ?: "Upload failed"
                                     }
@@ -196,12 +215,15 @@ fun UploadQueueBar(
                                         } else {
                                             MaterialTheme.colorScheme.onSurfaceVariant
                                         },
-                                        maxLines = 1,
+                                        maxLines = if (task.status == UploadStatus.FAILED) 3 else 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
                                 if (task.status == UploadStatus.FAILED) {
-                                    IconButton(onClick = { onRetry(task.id) }) {
+                                    IconButton(
+                                        onClick = { onRetry(task.id) },
+                                        modifier = Modifier.testTag("retry_upload_${task.id}")
+                                    ) {
                                         Icon(
                                             imageVector = Icons.Rounded.Refresh,
                                             contentDescription = stringResource(R.string.retry),
@@ -209,12 +231,29 @@ fun UploadQueueBar(
                                         )
                                     }
                                 }
-                                IconButton(onClick = { onDismiss(task.id) }) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Close,
-                                        contentDescription = stringResource(R.string.dismiss),
-                                        modifier = Modifier.size(18.dp)
-                                    )
+                                if (isActive) {
+                                    IconButton(
+                                        onClick = { onCancel(task.id) },
+                                        modifier = Modifier.testTag("cancel_upload_${task.id}")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = "Cancel upload",
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                } else {
+                                    IconButton(
+                                        onClick = { onDismiss(task.id) },
+                                        modifier = Modifier.testTag("dismiss_upload_${task.id}")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = stringResource(R.string.dismiss),
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -355,6 +394,297 @@ fun ChooseTargetFolderDialog(
         dismissButton = {
             TextButton(onClick = onDismiss) {
                 Text(stringResource(R.string.cancel))
+            }
+        }
+    )
+}
+
+@Composable
+fun DuplicateFilesDialog(
+    duplicateNames: List<String>,
+    uniqueCount: Int,
+    onSkipDuplicates: () -> Unit,
+    onUploadAll: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val previewNames = duplicateNames.take(5)
+    val overflow = (duplicateNames.size - previewNames.size).coerceAtLeast(0)
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Rounded.WarningAmber,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.tertiary
+            )
+        },
+        title = {
+            Text(
+                if (duplicateNames.size == 1) "Duplicate file detected"
+                else "${duplicateNames.size} duplicate files detected"
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "These files already exist in this destination with the same name and size:",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                previewNames.forEach { name ->
+                    Text(
+                        text = "• $name",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (overflow > 0) {
+                    Text(
+                        text = "• and $overflow more…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onSkipDuplicates,
+                modifier = Modifier.testTag("duplicate_skip_button")
+            ) {
+                Text(if (uniqueCount > 0) "Skip duplicates ($uniqueCount)" else "Skip all")
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.testTag("duplicate_cancel_button")
+                ) {
+                    Text(stringResource(R.string.cancel))
+                }
+                TextButton(
+                    onClick = onUploadAll,
+                    modifier = Modifier.testTag("duplicate_upload_all_button")
+                ) {
+                    Text("Upload anyway")
+                }
+            }
+        }
+    )
+}
+
+@Composable
+fun MoveToFolderDialog(
+    folders: List<DriveFolderEntity>,
+    sourceChatId: Long,
+    photosVaultChatId: Long,
+    onSelectTarget: (DriveFolderEntity) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val targets = remember(folders, sourceChatId, photosVaultChatId) {
+        buildList {
+            if (photosVaultChatId != 0L && photosVaultChatId != sourceChatId) {
+                add(
+                    DriveFolderEntity(
+                        chatId = photosVaultChatId,
+                        title = TdLibManager.PHOTOS_VAULT_TITLE,
+                        isPhotosVault = true
+                    )
+                )
+            }
+            addAll(folders.filter { it.chatId != sourceChatId })
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Move to…") },
+        text = {
+            if (targets.isEmpty()) {
+                Text("Create another Drive folder first to move items.")
+            } else {
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    items(targets, key = { it.chatId }) { target ->
+                        ListItem(
+                            headlineContent = { Text(target.title) },
+                            supportingContent = {
+                                Text(
+                                    if (target.isPhotosVault) "Photos & videos timeline"
+                                    else "${target.itemCount} items"
+                                )
+                            },
+                            leadingContent = {
+                                Icon(
+                                    imageVector = if (target.isPhotosVault) Icons.Rounded.PhotoLibrary else Icons.Rounded.Folder,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            },
+                            modifier = Modifier
+                                .clickable { onSelectTarget(target) }
+                                .testTag("move_target_${target.chatId}")
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.cancel))
+            }
+        }
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun IncomingShareDestinationSheet(
+    uriCount: Int,
+    folders: List<DriveFolderEntity>,
+    onSendToPhotosVault: () -> Unit,
+    onSendToFolder: (DriveFolderEntity) -> Unit,
+    onDismiss: () -> Unit
+) {
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(modifier = Modifier.padding(bottom = 28.dp)) {
+            Text(
+                text = "Save $uriCount shared item${if (uriCount == 1) "" else "s"} to TeleVault",
+                style = MaterialTheme.typography.titleLarge,
+                modifier = Modifier.padding(horizontal = 24.dp, vertical = 6.dp)
+            )
+            Text(
+                text = "Choose where to upload",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 24.dp, vertical = 2.dp)
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+
+            ListItem(
+                headlineContent = { Text(TdLibManager.PHOTOS_VAULT_TITLE) },
+                supportingContent = { Text("Save to your Photos timeline") },
+                leadingContent = {
+                    Icon(
+                        imageVector = Icons.Rounded.PhotoLibrary,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                },
+                modifier = Modifier
+                    .clickable {
+                        onDismiss()
+                        onSendToPhotosVault()
+                    }
+                    .testTag("incoming_share_photos_vault")
+            )
+
+            folders.forEach { folder ->
+                ListItem(
+                    headlineContent = { Text(folder.title) },
+                    supportingContent = { Text("${folder.itemCount} items") },
+                    leadingContent = {
+                        Icon(
+                            imageVector = Icons.Rounded.Folder,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.tertiary
+                        )
+                    },
+                    modifier = Modifier
+                        .clickable {
+                            onDismiss()
+                            onSendToFolder(folder)
+                        }
+                        .testTag("incoming_share_folder_${folder.chatId}")
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun LargeFilesDialog(
+    oversizedFiles: List<LargeFileInfo>,
+    normalCount: Int,
+    isPremium: Boolean,
+    onSplitAndUpload: () -> Unit,
+    onSkipOversized: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val limitLabel = if (isPremium) "4 GB (Telegram Premium)" else "2 GB (standard Telegram)"
+    val previewFiles = oversizedFiles.take(4)
+    val overflow = (oversizedFiles.size - previewFiles.size).coerceAtLeast(0)
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Rounded.WarningAmber,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.tertiary
+            )
+        },
+        title = {
+            Text(
+                if (oversizedFiles.size == 1) "File exceeds Telegram's limit"
+                else "${oversizedFiles.size} files exceed Telegram's limit"
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Telegram allows up to $limitLabel per file. Split oversized files into 1.9 GB parts (.part001, .part002…) to upload safely one part at a time?",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                previewFiles.forEach { info ->
+                    Text(
+                        text = "• ${info.displayName} (${Formatters.formatBytes(info.sizeBytes)} → ${info.partCount} parts)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (overflow > 0) {
+                    Text(
+                        text = "• and $overflow more…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Text(
+                    text = "You can recombine parts later with 7-Zip or cat file.part* > file.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onSplitAndUpload,
+                modifier = Modifier.testTag("large_file_split_button")
+            ) {
+                Text("Split & Upload")
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.testTag("large_file_cancel_button")
+                ) {
+                    Text(stringResource(R.string.cancel))
+                }
+                if (normalCount > 0) {
+                    TextButton(
+                        onClick = onSkipOversized,
+                        modifier = Modifier.testTag("large_file_skip_button")
+                    ) {
+                        Text("Skip large ($normalCount)")
+                    }
+                }
             }
         }
     )

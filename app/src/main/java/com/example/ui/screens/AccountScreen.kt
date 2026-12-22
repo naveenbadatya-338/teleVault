@@ -17,13 +17,17 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Password
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material3.AlertDialog
@@ -35,6 +39,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -54,6 +59,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
@@ -71,15 +78,24 @@ fun AccountScreen(
     cacheSizeBytes: Long,
     maskedApiId: String,
     uploadAsOriginal: Boolean,
+    appLockEnabled: Boolean,
+    biometricEnabled: Boolean,
+    hasPin: Boolean,
     onToggleUploadAsOriginal: (Boolean) -> Unit,
+    onSavePin: (String) -> Unit,
+    onDisableAppLock: () -> Unit,
+    onToggleBiometric: (Boolean) -> Unit,
     onClearCache: () -> Unit,
     onSignOut: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val primaryArgb = MaterialTheme.colorScheme.primary.toArgb()
+    val biometricsSupported = remember(context) { canUseBiometrics(context) }
+
     var showSignOutDialog by remember { mutableStateOf(false) }
     var showClearCacheDialog by remember { mutableStateOf(false) }
+    var showSetPinDialog by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -99,9 +115,7 @@ fun AccountScreen(
         item {
             Card(
                 shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-                ),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
@@ -131,9 +145,7 @@ fun AccountScreen(
                             )
                         }
                     }
-
                     Spacer(modifier = Modifier.width(16.dp))
-
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = user?.displayName ?: "Telegram Account",
@@ -155,6 +167,32 @@ fun AccountScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
+                        if (user != null) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (user.isPremium) {
+                                    MaterialTheme.colorScheme.primaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainerHigh
+                                }
+                            ) {
+                                Text(
+                                    text = if (user.isPremium) {
+                                        "Telegram Premium • 4 GB max/file"
+                                    } else {
+                                        "Standard • 2 GB max/file (auto-split available)"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (user.isPremium) {
+                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -166,24 +204,122 @@ fun AccountScreen(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                StatChipCard(
-                    icon = Icons.Rounded.PhotoLibrary,
-                    label = "Photos",
-                    value = photoCount.toString(),
-                    modifier = Modifier.weight(1f)
-                )
-                StatChipCard(
-                    icon = Icons.Rounded.Folder,
-                    label = "Folders",
-                    value = folderCount.toString(),
-                    modifier = Modifier.weight(1f)
-                )
-                StatChipCard(
-                    icon = Icons.Rounded.Storage,
-                    label = "Cache",
-                    value = Formatters.formatBytes(cacheSizeBytes),
-                    modifier = Modifier.weight(1f)
-                )
+                StatChipCard(Icons.Rounded.PhotoLibrary, "Photos", photoCount.toString(), Modifier.weight(1f))
+                StatChipCard(Icons.Rounded.Folder, "Folders", folderCount.toString(), Modifier.weight(1f))
+                StatChipCard(Icons.Rounded.Storage, "Cache", Formatters.formatBytes(cacheSizeBytes), Modifier.weight(1f))
+            }
+        }
+
+        // Security & App Lock Card
+        item {
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(vertical = 6.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                if (appLockEnabled) onDisableAppLock()
+                                else showSetPinDialog = true
+                            }
+                            .padding(horizontal = 20.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(MaterialTheme.colorScheme.primaryContainer),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Rounded.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+                        }
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("App Lock", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = if (appLockEnabled) "Protected with 4-digit PIN${if (biometricEnabled && biometricsSupported) " & fingerprint" else ""}"
+                                else "Require fingerprint or PIN when opening TeleVault",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Switch(
+                            checked = appLockEnabled,
+                            onCheckedChange = { enable ->
+                                if (enable) showSetPinDialog = true else onDisableAppLock()
+                            },
+                            modifier = Modifier.testTag("toggle_app_lock_switch")
+                        )
+                    }
+
+                    if (appLockEnabled && biometricsSupported) {
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 20.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onToggleBiometric(!biometricEnabled) }
+                                .padding(horizontal = 20.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(MaterialTheme.colorScheme.secondaryContainer),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(Icons.Rounded.Fingerprint, contentDescription = null, tint = MaterialTheme.colorScheme.onSecondaryContainer, modifier = Modifier.size(22.dp))
+                            }
+                            Spacer(modifier = Modifier.width(14.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Fingerprint unlock", style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    text = "Use biometrics with PIN fallback",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Switch(
+                                checked = biometricEnabled,
+                                onCheckedChange = onToggleBiometric,
+                                modifier = Modifier.testTag("toggle_biometric_switch")
+                            )
+                        }
+                    }
+
+                    if (appLockEnabled || hasPin) {
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 20.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showSetPinDialog = true }
+                                .padding(horizontal = 20.dp, vertical = 14.dp)
+                                .testTag("change_pin_row"),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(MaterialTheme.colorScheme.secondaryContainer),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(Icons.Rounded.Password, contentDescription = null, tint = MaterialTheme.colorScheme.onSecondaryContainer, modifier = Modifier.size(20.dp))
+                            }
+                            Spacer(modifier = Modifier.width(14.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Change 4-digit PIN", style = MaterialTheme.typography.titleMedium)
+                                Text("Update your fallback unlock PIN", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -191,9 +327,7 @@ fun AccountScreen(
         item {
             Card(
                 shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-                ),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(vertical = 6.dp)) {
@@ -211,24 +345,12 @@ fun AccountScreen(
                                 .background(MaterialTheme.colorScheme.tertiaryContainer),
                             contentAlignment = Alignment.Center
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.CloudDone,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.tertiary,
-                                modifier = Modifier.size(22.dp)
-                            )
+                            Icon(Icons.Rounded.CloudDone, contentDescription = null, tint = MaterialTheme.colorScheme.tertiary, modifier = Modifier.size(22.dp))
                         }
                         Spacer(modifier = Modifier.width(14.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = stringResource(R.string.upload_as_original_title),
-                                style = MaterialTheme.typography.titleMedium
-                            )
-                            Text(
-                                text = stringResource(R.string.upload_as_original_desc),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                            Text(stringResource(R.string.upload_as_original_title), style = MaterialTheme.typography.titleMedium)
+                            Text(stringResource(R.string.upload_as_original_desc), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         Spacer(modifier = Modifier.width(12.dp))
                         Switch(
@@ -238,10 +360,7 @@ fun AccountScreen(
                         )
                     }
 
-                    HorizontalDivider(
-                        modifier = Modifier.padding(horizontal = 20.dp),
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
-                    )
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 20.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
                     Row(
                         modifier = Modifier
@@ -258,24 +377,12 @@ fun AccountScreen(
                                 .background(MaterialTheme.colorScheme.secondaryContainer),
                             contentAlignment = Alignment.Center
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.CleaningServices,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                modifier = Modifier.size(20.dp)
-                            )
+                            Icon(Icons.Rounded.CleaningServices, contentDescription = null, tint = MaterialTheme.colorScheme.onSecondaryContainer, modifier = Modifier.size(20.dp))
                         }
                         Spacer(modifier = Modifier.width(14.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = stringResource(R.string.clear_cache_title),
-                                style = MaterialTheme.typography.titleMedium
-                            )
-                            Text(
-                                text = "Currently using ${Formatters.formatBytes(cacheSizeBytes)} on device",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                            Text(stringResource(R.string.clear_cache_title), style = MaterialTheme.typography.titleMedium)
+                            Text("Currently using ${Formatters.formatBytes(cacheSizeBytes)} on device", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                 }
@@ -286,27 +393,14 @@ fun AccountScreen(
         item {
             Card(
                 shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-                ),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(
-                    modifier = Modifier.padding(20.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
+                Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Rounded.Key,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(20.dp)
-                        )
+                        Icon(Icons.Rounded.Key, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "Encrypted API Session",
-                            style = MaterialTheme.typography.titleMedium
-                        )
+                        Text("Encrypted API Session", style = MaterialTheme.typography.titleMedium)
                     }
                     Text(
                         text = "API ID: $maskedApiId • Secured with Android Keystore AES-256-GCM encryption.",
@@ -314,20 +408,11 @@ fun AccountScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     OutlinedButton(
-                        onClick = {
-                            FileHelpers.openUrlInCustomTab(context, "https://my.telegram.org", primaryArgb)
-                        },
+                        onClick = { FileHelpers.openUrlInCustomTab(context, "https://my.telegram.org", primaryArgb) },
                         shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("account_open_portal_button")
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("account_open_portal_button")
                     ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
+                        Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
                         Text("Manage keys at my.telegram.org")
                     }
@@ -335,7 +420,7 @@ fun AccountScreen(
             }
         }
 
-        // Prominent Sign Out Button
+        // Sign Out Button
         item {
             Spacer(modifier = Modifier.height(4.dp))
             Button(
@@ -345,24 +430,23 @@ fun AccountScreen(
                     contentColor = MaterialTheme.colorScheme.onErrorContainer
                 ),
                 shape = RoundedCornerShape(18.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(54.dp)
-                    .testTag("sign_out_button")
+                modifier = Modifier.fillMaxWidth().height(54.dp).testTag("sign_out_button")
             ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.Logout,
-                    contentDescription = null,
-                    modifier = Modifier.size(20.dp)
-                )
+                Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null, modifier = Modifier.size(20.dp))
                 Spacer(modifier = Modifier.width(10.dp))
-                Text(
-                    text = stringResource(R.string.sign_out_title),
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.Bold
-                )
+                Text(stringResource(R.string.sign_out_title), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
             }
         }
+    }
+
+    if (showSetPinDialog) {
+        SetPinDialog(
+            onDismiss = { showSetPinDialog = false },
+            onSavePin = { pin ->
+                showSetPinDialog = false
+                onSavePin(pin)
+            }
+        )
     }
 
     if (showClearCacheDialog) {
@@ -370,24 +454,17 @@ fun AccountScreen(
             onDismissRequest = { showClearCacheDialog = false },
             icon = { Icon(Icons.Rounded.CleaningServices, contentDescription = null) },
             title = { Text("Clear local thumbnail cache?") },
-            text = {
-                Text("Frees up ${Formatters.formatBytes(cacheSizeBytes)} of cached thumbnails and staged files. Thumbnails will reload from Telegram as needed.")
-            },
+            text = { Text("Frees up ${Formatters.formatBytes(cacheSizeBytes)} of cached thumbnails and staged files.") },
             confirmButton = {
-                Button(
-                    onClick = {
-                        showClearCacheDialog = false
-                        onClearCache()
-                    },
-                    modifier = Modifier.testTag("confirm_clear_cache_button")
-                ) {
+                Button(onClick = {
+                    showClearCacheDialog = false
+                    onClearCache()
+                }, modifier = Modifier.testTag("confirm_clear_cache_button")) {
                     Text("Clear cache")
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showClearCacheDialog = false }) {
-                    Text(stringResource(R.string.cancel))
-                }
+                TextButton(onClick = { showClearCacheDialog = false }) { Text(stringResource(R.string.cancel)) }
             }
         )
     }
@@ -395,13 +472,7 @@ fun AccountScreen(
     if (showSignOutDialog) {
         AlertDialog(
             onDismissRequest = { showSignOutDialog = false },
-            icon = {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.Logout,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.error
-                )
-            },
+            icon = { Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
             title = { Text(stringResource(R.string.sign_out_confirm_title)) },
             text = { Text(stringResource(R.string.sign_out_confirm_body)) },
             confirmButton = {
@@ -420,12 +491,72 @@ fun AccountScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showSignOutDialog = false }) {
-                    Text(stringResource(R.string.cancel))
-                }
+                TextButton(onClick = { showSignOutDialog = false }) { Text(stringResource(R.string.cancel)) }
             }
         )
     }
+}
+
+@Composable
+private fun SetPinDialog(
+    onDismiss: () -> Unit,
+    onSavePin: (String) -> Unit
+) {
+    var pin by remember { mutableStateOf("") }
+    var confirmPin by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(Icons.Rounded.Lock, contentDescription = null) },
+        title = { Text("Set 4-digit PIN") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("This PIN unlocks TeleVault and acts as a backup if fingerprint isn't used.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                OutlinedTextField(
+                    value = pin,
+                    onValueChange = { value -> pin = value.filter { it.isDigit() }.take(4); error = null },
+                    label = { Text("4-digit PIN") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth().testTag("set_pin_input")
+                )
+                OutlinedTextField(
+                    value = confirmPin,
+                    onValueChange = { value -> confirmPin = value.filter { it.isDigit() }.take(4); error = null },
+                    label = { Text("Confirm PIN") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth().testTag("confirm_pin_input")
+                )
+                if (error != null) {
+                    Text(error!!, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    when {
+                        pin.length != 4 -> error = "PIN must be 4 digits."
+                        pin != confirmPin -> error = "PINs do not match."
+                        else -> onSavePin(pin)
+                    }
+                },
+                enabled = pin.length == 4 && confirmPin.length == 4,
+                modifier = Modifier.testTag("save_pin_button")
+            ) {
+                Text(stringResource(R.string.save))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
+        }
+    )
 }
 
 @Composable
@@ -445,22 +576,9 @@ private fun StatChipCard(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(20.dp)
-            )
-            Text(
-                text = value,
-                style = MaterialTheme.typography.titleMedium,
-                maxLines = 1
-            )
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+            Text(value, style = MaterialTheme.typography.titleMedium, maxLines = 1)
+            Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }

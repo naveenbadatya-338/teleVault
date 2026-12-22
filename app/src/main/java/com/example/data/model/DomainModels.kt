@@ -32,7 +32,8 @@ data class TelegramUserProfile(
     val username: String = "",
     val phoneNumber: String = "",
     val profilePhotoPath: String? = null,
-    val profilePhotoFileId: Int = 0
+    val profilePhotoFileId: Int = 0,
+    val isPremium: Boolean = false
 ) {
     val displayName: String
         get() = listOf(firstName, lastName).filter { it.isNotBlank() }.joinToString(" ")
@@ -62,18 +63,34 @@ data class UploadTask(
     val targetFolderName: String,
     val asOriginalDocument: Boolean,
     val stagedFilePath: String? = null,
+    val width: Int = 0,
+    val height: Int = 0,
+    val durationSec: Int = 0,
     val telegramFileId: Int = 0,
     val messageId: Long = 0L,
     val bytesUploaded: Long = 0L,
     val totalBytes: Long = 0L,
     val status: UploadStatus = UploadStatus.QUEUED,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val isStaging: Boolean = false,
+    val partOffset: Long = 0L,
+    val partLength: Long = 0L,
+    val partIndex: Int = 0,
+    val partCount: Int = 0,
+    val splitGroupId: String = "",
+    val splitOriginalName: String = "",
+    val splitOriginalMime: String = "",
+    val splitTotalBytes: Long = 0L,
+    val captionOverride: String? = null,
+    val thumbnailPathOverride: String? = null
 ) {
+    val isSplitPart: Boolean get() = partCount > 1
+
     val progress: Float
         get() = when {
             status == UploadStatus.COMPLETED -> 1f
             totalBytes <= 0L -> 0f
-            else -> (bytesUploaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+            else -> (bytesUploaded.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
         }
 }
 

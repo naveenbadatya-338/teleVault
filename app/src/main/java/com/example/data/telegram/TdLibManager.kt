@@ -8,6 +8,7 @@ import com.example.data.local.SecureCredentialStore
 import com.example.data.local.TeleVaultDatabase
 import com.example.data.model.AuthState
 import com.example.data.model.DownloadProgressState
+import com.example.data.model.SplitPartMeta
 import com.example.data.model.TelegramUserProfile
 import com.example.util.FileHelpers
 import io.github.tdlibandroid.ktx.TdClient
@@ -16,6 +17,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -27,6 +29,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.drinkless.tdlib.TdApi
 import java.io.File
+import java.io.RandomAccessFile
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 class TdLibManager(
@@ -68,6 +72,8 @@ class TdLibManager(
     val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
 
     private val requestedThumbDownloads = ConcurrentHashMap.newKeySet<Int>()
+    private val generatingThumbIds = ConcurrentHashMap.newKeySet<String>()
+    private val pendingUploadThumbs = ConcurrentHashMap<Long, String>()
     private var lastSubmittedPhone: String = ""
 
     /**
@@ -160,14 +166,28 @@ class TdLibManager(
             }
             is TdApi.UpdateMessageSendSucceeded -> {
                 _messageSendSucceeded.tryEmit(update)
-                indexMessage(update.message)
-                updateFolderItemCount(update.message.chatId)
+                val chatId = update.message.chatId
+                val oldId = MediaItemEntity.buildId(chatId, update.oldMessageId)
+                val oldItem = database.mediaItemDao().getById(oldId)
+                val stagedThumb = pendingUploadThumbs.remove(update.oldMessageId)
+                if (update.oldMessageId != 0L && update.oldMessageId != update.message.id) {
+                    database.mediaItemDao().deleteById(oldId)
+                }
+                indexMessage(
+                    message = update.message,
+                    fallbackThumbPath = stagedThumb ?: oldItem?.localThumbnailPath,
+                    fallbackFilePath = oldItem?.localFilePath
+                )
+                updateFolderItemCount(chatId)
             }
             is TdApi.UpdateMessageSendFailed -> {
+                pendingUploadThumbs.remove(update.oldMessageId)
                 _messageSendFailed.tryEmit(update)
             }
             is TdApi.UpdateNewMessage -> {
                 val msg = update.message
+                // Skip temporary unsent local messages; UpdateMessageSendSucceeded indexes the confirmed message
+                if (msg.sendingState != null) return
                 val knownFolder = database.driveFolderDao().getFolderById(msg.chatId)
                 if (knownFolder != null || msg.chatId == _photosVaultChatId.value) {
                     indexMessage(msg)
@@ -310,7 +330,8 @@ class TdLibManager(
                 username = username,
                 phoneNumber = user.phoneNumber.orEmpty(),
                 profilePhotoPath = localPath,
-                profilePhotoFileId = smallPhoto?.id ?: 0
+                profilePhotoFileId = smallPhoto?.id ?: 0,
+                isPremium = user.isPremium
             )
             if (smallPhoto != null && localPath == null) {
                 requestFileDownload(smallPhoto.id, priority = 8)
@@ -442,6 +463,97 @@ class TdLibManager(
         }
     }
 
+    suspend fun renameDriveFolder(chatId: Long, newTitle: String): Result<Unit> {
+        val cleanTitle = newTitle.trim()
+        if (cleanTitle.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Folder name cannot be empty."))
+        }
+        return runCatching {
+            val client = requireClient()
+            client.send(TdApi.SetChatTitle(chatId, cleanTitle))
+            val existing = database.driveFolderDao().getFolderById(chatId)
+            if (existing != null) {
+                database.driveFolderDao().upsert(
+                    existing.copy(title = cleanTitle, lastSyncedAt = System.currentTimeMillis())
+                )
+            }
+        }
+    }
+
+    suspend fun deleteDriveFolder(chatId: Long): Result<Unit> {
+        return runCatching {
+            val client = requireClient()
+            runCatching { client.send(TdApi.DeleteChat(chatId)) }
+                .onFailure { client.send(TdApi.LeaveChat(chatId)) }
+            database.mediaItemDao().deleteByChatId(chatId)
+            database.driveFolderDao().deleteByChatId(chatId)
+        }
+    }
+
+    suspend fun moveMediaItems(
+        items: List<MediaItemEntity>,
+        targetChatId: Long
+    ): Result<Int> {
+        val movable = items.filter { it.chatId != targetChatId }
+        if (movable.isEmpty()) return Result.success(0)
+        return runCatching {
+            val client = requireClient()
+            var movedCount = 0
+            val bySource = movable.groupBy { it.chatId }
+            for ((sourceChatId, sourceItems) in bySource) {
+                val msgIds = sourceItems.map { it.messageId }.toLongArray()
+                val forwarded = client.send(
+                    TdApi.ForwardMessages(
+                        targetChatId,
+                        null,
+                        sourceChatId,
+                        msgIds,
+                        null,
+                        true,
+                        false
+                    )
+                )
+                if (!forwarded.messages.isNullOrEmpty()) {
+                    forwarded.messages.forEach { msg ->
+                        if (msg != null) indexMessage(msg)
+                    }
+                    // Delete from source only after copy succeeds
+                    client.send(TdApi.DeleteMessages(sourceChatId, msgIds, true))
+                    database.mediaItemDao().deleteByIds(sourceItems.map { it.id })
+                    updateFolderItemCount(sourceChatId)
+                    movedCount += sourceItems.size
+                }
+            }
+            updateFolderItemCount(targetChatId)
+            movedCount
+        }
+    }
+
+    suspend fun deleteMediaItemsBatch(items: List<MediaItemEntity>): Result<Int> {
+        if (items.isEmpty()) return Result.success(0)
+        return runCatching {
+            val client = requireClient()
+            val byChat = items.groupBy { it.chatId }
+            for ((chatId, chatItems) in byChat) {
+                val ids = chatItems.map { it.messageId }.toLongArray()
+                client.send(TdApi.DeleteMessages(chatId, ids, true))
+                database.mediaItemDao().deleteByIds(chatItems.map { it.id })
+                updateFolderItemCount(chatId)
+            }
+            items.size
+        }
+    }
+
+    suspend fun cancelMessageSend(chatId: Long, messageId: Long) {
+        if (chatId == 0L || messageId == 0L) return
+        pendingUploadThumbs.remove(messageId)
+        runCatching {
+            val client = tdClient ?: return
+            client.send(TdApi.DeleteMessages(chatId, longArrayOf(messageId), true))
+        }
+        database.mediaItemDao().deleteById(MediaItemEntity.buildId(chatId, messageId))
+    }
+
     suspend fun syncChatHistory(chatId: Long, maxMessages: Int = 200) {
         if (chatId == 0L) return
         val client = tdClient ?: return
@@ -468,15 +580,37 @@ class TdLibManager(
                 if (messages.size < 50) break
             }
 
-            if (items.isNotEmpty()) {
-                // Preserve already-downloaded local paths if present
-                val merged = items.map { incoming ->
+            val reachedHistoryEnd = totalFetched < maxMessages
+            val dedupedItems = items
+                .distinctBy { it.messageId }
+
+            // Reconcile Room cache: remove stale temporary/duplicate/deleted rows when full history fetched
+            if (reachedHistoryEnd) {
+                val existingRows = database.mediaItemDao().getAllByChat(chatId)
+                val validIds = dedupedItems.map { it.id }.toSet()
+                val staleIds = existingRows.filter { it.id !in validIds }.map { it.id }
+                if (staleIds.isNotEmpty()) {
+                    database.mediaItemDao().deleteByIds(staleIds)
+                }
+            }
+
+            if (dedupedItems.isNotEmpty()) {
+                // Preserve already-downloaded local paths and trigger missing thumbnails
+                val merged = dedupedItems.map { incoming ->
                     val existing = database.mediaItemDao().getById(incoming.id)
                     val existingThumb = existing?.localThumbnailPath?.takeIf { File(it).exists() }
                     val existingFile = existing?.localFilePath?.takeIf { File(it).exists() }
+                    val localFile = incoming.localFilePath ?: existingFile
+                    var localThumb = incoming.localThumbnailPath ?: existingThumb
+
+                    if (localThumb == null && incoming.isVideo && localFile != null) {
+                        localThumb = extractAndCacheVideoThumb(incoming.id, localFile)
+                    }
+
                     val mergedItem = incoming.copy(
-                        localThumbnailPath = incoming.localThumbnailPath ?: existingThumb,
-                        localFilePath = incoming.localFilePath ?: existingFile
+                        localThumbnailPath = localThumb,
+                        localFilePath = localFile,
+                        isFavorite = existing?.isFavorite ?: false
                     )
                     if (mergedItem.localThumbnailPath == null && mergedItem.thumbnailFileId > 0) {
                         requestThumbnailDownload(mergedItem.thumbnailFileId)
@@ -502,17 +636,38 @@ class TdLibManager(
         width: Int,
         height: Int,
         durationSec: Int,
-        asOriginalDocument: Boolean
+        asOriginalDocument: Boolean,
+        captionOverride: String? = null,
+        thumbnailPathOverride: String? = null
     ): TdApi.Message {
         val client = requireClient()
         val inputFile = TdApi.InputFileLocal(localFilePath)
-        val caption = TdApi.FormattedText(displayName, emptyArray())
+        val caption = TdApi.FormattedText(captionOverride ?: displayName, emptyArray())
+
+        val thumbDir = File(tdlibDir, "thumbnails").apply { mkdirs() }
+        val thumbFile = File(thumbDir, "up_${System.currentTimeMillis()}_${displayName.hashCode()}.jpg")
+        val generatedThumb = if (!thumbnailPathOverride.isNullOrBlank() && File(thumbnailPathOverride).exists()) {
+            val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeFile(thumbnailPathOverride, opts)
+            com.example.util.ThumbnailResult(
+                path = thumbnailPathOverride,
+                width = opts.outWidth.coerceAtLeast(1),
+                height = opts.outHeight.coerceAtLeast(1)
+            )
+        } else when {
+            isVideo -> FileHelpers.generateVideoThumbnail(localFilePath, thumbFile)
+            isImage -> FileHelpers.generateImageThumbnail(localFilePath, thumbFile)
+            else -> null
+        }
+        val inputThumb = generatedThumb?.let {
+            TdApi.InputThumbnail(TdApi.InputFileLocal(it.path), it.width, it.height)
+        }
 
         val content: TdApi.InputMessageContent = when {
             asOriginalDocument || (!isImage && !isVideo) -> {
                 val inputDoc = TdApi.InputDocument(
                     inputFile,
-                    null,
+                    inputThumb,
                     false
                 )
                 TdApi.InputMessageDocument(inputDoc, caption)
@@ -520,7 +675,7 @@ class TdLibManager(
             isVideo -> {
                 val inputVideo = TdApi.InputVideo(
                     inputFile,
-                    null,
+                    inputThumb,
                     null,
                     0,
                     IntArray(0),
@@ -534,7 +689,7 @@ class TdLibManager(
             else -> {
                 val inputPhoto = TdApi.InputPhoto(
                     inputFile,
-                    null,
+                    inputThumb,
                     null,
                     IntArray(0),
                     width,
@@ -544,7 +699,7 @@ class TdLibManager(
             }
         }
 
-        return client.send(
+        val sentMessage = client.send(
             TdApi.SendMessage(
                 chatId,
                 null,
@@ -554,6 +709,14 @@ class TdLibManager(
                 content
             )
         )
+        if (generatedThumb != null) {
+            if (sentMessage.sendingState == null) {
+                indexMessage(sentMessage, fallbackThumbPath = generatedThumb.path)
+            } else {
+                pendingUploadThumbs[sentMessage.id] = generatedThumb.path
+            }
+        }
+        return sentMessage
     }
 
     suspend fun renameMediaItem(item: MediaItemEntity, newName: String): Result<Unit> {
@@ -572,6 +735,53 @@ class TdLibManager(
                 )
             )
             database.mediaItemDao().updateDisplayName(item.id, cleaned, cleaned)
+        }
+    }
+
+    suspend fun renameSplitGroup(
+        parts: List<MediaItemEntity>,
+        newOriginalName: String
+    ): Result<Unit> {
+        val cleaned = newOriginalName.trim()
+        if (cleaned.isEmpty()) return Result.failure(IllegalArgumentException("Name cannot be empty."))
+        return runCatching {
+            val client = requireClient()
+            val sorted = parts.sortedBy { SplitPartMeta.parse(it.caption, it.displayName, it.chatId)?.partIndex ?: 0 }
+            val existingMeta = sorted.firstNotNullOfOrNull { SplitPartMeta.parse(it.caption, it.displayName, it.chatId) }
+            val groupId = existingMeta?.groupId?.takeIf { !existingMeta.isLegacyFilenameOnly }
+                ?: "grp_${System.currentTimeMillis()}"
+            val totalBytes = maxOf(existingMeta?.totalBytes ?: 0L, sorted.sumOf { it.fileSizeBytes })
+            val mime = existingMeta?.originalMime ?: "application/octet-stream"
+            val duration = existingMeta?.durationSec ?: 0
+            val width = existingMeta?.width ?: 0
+            val height = existingMeta?.height ?: 0
+
+            sorted.forEachIndexed { idx, part ->
+                val partSuffix = String.format(Locale.US, ".part%03d", idx + 1)
+                val partDisplayName = "$cleaned$partSuffix"
+                val newCaption = SplitPartMeta.formatCaption(
+                    partDisplayName = partDisplayName,
+                    groupId = groupId,
+                    originalName = cleaned,
+                    originalMime = mime,
+                    partIndex = idx + 1,
+                    partCount = sorted.size,
+                    totalBytes = totalBytes,
+                    durationSec = duration,
+                    width = width,
+                    height = height
+                )
+                client.send(
+                    TdApi.EditMessageCaption(
+                        part.chatId,
+                        part.messageId,
+                        null,
+                        TdApi.FormattedText(newCaption, emptyArray()),
+                        false
+                    )
+                )
+                database.mediaItemDao().updateDisplayName(part.id, partDisplayName, newCaption)
+            }
         }
     }
 
@@ -609,6 +819,42 @@ class TdLibManager(
         requestFileDownload(fileId, priority = 4)
     }
 
+    fun ensureThumbnailForItem(item: MediaItemEntity) {
+        val hasThumb = item.localThumbnailPath?.let { File(it).exists() } == true
+        if (hasThumb) return
+
+        if (item.thumbnailFileId > 0) {
+            requestThumbnailDownload(item.thumbnailFileId)
+            return
+        }
+
+        val localPath = item.localFilePath?.takeIf { File(it).exists() }
+        if (item.isVideo && localPath != null) {
+            if (!generatingThumbIds.add(item.id)) return
+            scope.launch {
+                try {
+                    val thumb = extractAndCacheVideoThumb(item.id, localPath)
+                    if (thumb != null) {
+                        database.mediaItemDao().updateLocalThumbnailPathById(item.id, thumb)
+                    }
+                } finally {
+                    generatingThumbIds.remove(item.id)
+                }
+            }
+            return
+        }
+
+        if (item.isImage && item.telegramFileId > 0 && item.fileSizeBytes in 1..(12L * 1024 * 1024)) {
+            requestThumbnailDownload(item.telegramFileId)
+        }
+    }
+
+    private fun extractAndCacheVideoThumb(itemId: String, videoPath: String): String? {
+        val outFile = File(File(tdlibDir, "thumbnails"), "vid_${itemId.replace('/', '_')}.jpg")
+        if (outFile.exists() && outFile.length() > 0L) return outFile.absolutePath
+        return FileHelpers.generateVideoThumbnail(videoPath, outFile)?.path
+    }
+
     suspend fun ensureLocalFile(fileId: Int): String? {
         if (fileId <= 0) return null
         val client = tdClient ?: return null
@@ -620,6 +866,69 @@ class TdLibManager(
             }
             path
         }.getOrNull()
+    }
+
+    /**
+     * Streams a byte range [offset, offset + length) from a Telegram file using TDLib's
+     * native partial download API (DownloadFile with offset/limit + GetFileDownloadedPrefixSize).
+     * Prefetches ahead so video playback stays smooth without downloading multi-GB files upfront.
+     */
+    suspend fun readFileRange(
+        fileId: Int,
+        offset: Long,
+        length: Int,
+        isCancelled: () -> Boolean = { false }
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        if (fileId <= 0 || length <= 0) return@withContext null
+        val client = tdClient ?: return@withContext null
+        try {
+            val prefetchLimit = maxOf(length.toLong(), STREAM_PREFETCH_BYTES)
+            val initialFile = client.send(TdApi.DownloadFile(fileId, 32, offset, prefetchLimit, false))
+            var localPath = initialFile.local?.path?.takeIf { it.isNotBlank() }
+
+            val deadlineMs = System.currentTimeMillis() + 60_000L
+            var readyBytes = 0L
+            while (!isCancelled() && System.currentTimeMillis() < deadlineMs) {
+                val prefix = client.send(TdApi.GetFileDownloadedPrefixSize(fileId, offset))
+                readyBytes = prefix.size
+                if (readyBytes >= length.toLong()) break
+
+                val latest = client.send(TdApi.GetFile(fileId))
+                if (latest.local?.path?.isNotBlank() == true) {
+                    localPath = latest.local.path
+                }
+                val fileTotal = if (latest.expectedSize > 0L) latest.expectedSize else latest.size
+                val isCompleted = latest.local?.isDownloadingCompleted == true
+                if (isCompleted && readyBytes > 0L) break
+                if (fileTotal > 0L && offset + readyBytes >= fileTotal && readyBytes > 0L) break
+                if (latest.local?.isDownloadingActive == false && !isCompleted) {
+                    client.send(TdApi.DownloadFile(fileId, 32, offset, prefetchLimit, false))
+                }
+                delay(120L)
+            }
+
+            if (isCancelled() || localPath.isNullOrBlank() || readyBytes <= 0L) return@withContext null
+            val file = File(localPath)
+            if (!file.exists()) return@withContext null
+
+            val toRead = minOf(length.toLong(), readyBytes).toInt()
+            val out = ByteArray(toRead)
+            RandomAccessFile(file, "r").use { raf ->
+                raf.seek(offset)
+                var totalRead = 0
+                while (totalRead < toRead && !isCancelled()) {
+                    val read = raf.read(out, totalRead, toRead - totalRead)
+                    if (read <= 0) break
+                    totalRead += read
+                }
+                if (totalRead <= 0) null
+                else if (totalRead < toRead) out.copyOf(totalRead)
+                else out
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "readFileRange failed for file=$fileId offset=$offset: ${t.message}")
+            null
+        }
     }
 
     fun getLocalCacheSizeBytes(): Long {
@@ -722,18 +1031,40 @@ class TdLibManager(
                     database.mediaItemDao().updateLocalFilePath(file.id, localPath)
                     if (item.isImage && item.thumbnailFileId == 0) {
                         database.mediaItemDao().updateLocalThumbnailPath(file.id, localPath)
+                    } else if (item.isVideo && item.localThumbnailPath.isNullOrBlank()) {
+                        val thumb = extractAndCacheVideoThumb(item.id, localPath)
+                        if (thumb != null) {
+                            database.mediaItemDao().updateLocalThumbnailPathById(item.id, thumb)
+                        }
                     }
                 }
             }
         }
     }
 
-    private suspend fun indexMessage(message: TdApi.Message) {
+    private suspend fun indexMessage(
+        message: TdApi.Message,
+        fallbackThumbPath: String? = null,
+        fallbackFilePath: String? = null
+    ) {
         val item = parseMediaItem(message) ?: return
         val existing = database.mediaItemDao().getById(item.id)
+        val validExistingThumb = existing?.localThumbnailPath?.takeIf { File(it).exists() }
+        val validFallbackThumb = fallbackThumbPath?.takeIf { File(it).exists() }
+        val validExistingFile = existing?.localFilePath?.takeIf { File(it).exists() }
+        val validFallbackFile = fallbackFilePath?.takeIf { File(it).exists() }
+
+        val resolvedFile = item.localFilePath ?: validExistingFile ?: validFallbackFile
+        var resolvedThumb = item.localThumbnailPath ?: validExistingThumb ?: validFallbackThumb
+
+        if (resolvedThumb == null && item.isVideo && resolvedFile != null) {
+            resolvedThumb = extractAndCacheVideoThumb(item.id, resolvedFile)
+        }
+
         val merged = item.copy(
-            localThumbnailPath = item.localThumbnailPath ?: existing?.localThumbnailPath?.takeIf { File(it).exists() },
-            localFilePath = item.localFilePath ?: existing?.localFilePath?.takeIf { File(it).exists() }
+            localThumbnailPath = resolvedThumb,
+            localFilePath = resolvedFile,
+            isFavorite = existing?.isFavorite ?: false
         )
         database.mediaItemDao().upsert(merged)
         if (merged.localThumbnailPath == null && merged.thumbnailFileId > 0) {
@@ -754,15 +1085,20 @@ class TdLibManager(
         return when (val content = message.content) {
             is TdApi.MessageDocument -> {
                 val doc = content.document
-                val caption = content.caption?.text.orEmpty().trim()
-                val fileName = caption.ifBlank { doc.fileName.ifBlank { "document_$msgId" } }
+                val rawCaption = content.caption?.text.orEmpty().trim()
+                val splitMeta = SplitPartMeta.parse(rawCaption, doc.fileName, chatId)
+                val cleanCaptionText = SplitPartMeta.stripTagFromCaption(rawCaption)
+                val fileName = cleanCaptionText.ifBlank { doc.fileName.ifBlank { "document_$msgId" } }
                 val mime = doc.mimeType.orEmpty().ifBlank { "application/octet-stream" }
                 val isImg = FileHelpers.isImageMime(mime, fileName)
                 val isVid = FileHelpers.isVideoMime(mime, fileName)
                 val thumbFile = doc.thumbnail?.file
                 val docFile = doc.document
+                val itemId = MediaItemEntity.buildId(chatId, msgId)
+                val fullThumbPath = thumbFile?.local?.path?.takeIf { it.isNotBlank() && File(it).exists() }
+                    ?: saveMiniThumbnail(itemId, doc.minithumbnail)
                 MediaItemEntity(
-                    id = MediaItemEntity.buildId(chatId, msgId),
+                    id = itemId,
                     chatId = chatId,
                     messageId = msgId,
                     telegramFileId = docFile.id,
@@ -773,13 +1109,14 @@ class TdLibManager(
                     dateAddedEpochSec = epoch,
                     isVideo = isVid,
                     isImage = isImg,
-                    width = doc.thumbnail?.width ?: 0,
-                    height = doc.thumbnail?.height ?: 0,
+                    durationSec = splitMeta?.durationSec ?: 0,
+                    width = doc.thumbnail?.width ?: doc.minithumbnail?.width ?: splitMeta?.width ?: 0,
+                    height = doc.thumbnail?.height ?: doc.minithumbnail?.height ?: splitMeta?.height ?: 0,
                     isOriginalDocument = true,
                     thumbnailFileId = thumbFile?.id ?: 0,
-                    localThumbnailPath = thumbFile?.local?.path?.takeIf { it.isNotBlank() && File(it).exists() },
+                    localThumbnailPath = fullThumbPath,
                     localFilePath = docFile.local?.path?.takeIf { it.isNotBlank() && File(it).exists() },
-                    caption = caption
+                    caption = rawCaption
                 )
             }
             is TdApi.MessagePhoto -> {
@@ -788,8 +1125,11 @@ class TdLibManager(
                 val thumb = sizes.minByOrNull { kotlin.math.abs(it.width - 360) } ?: best
                 val caption = content.caption?.text.orEmpty().trim()
                 val fileName = caption.ifBlank { "IMG_$msgId.jpg" }
+                val itemId = MediaItemEntity.buildId(chatId, msgId)
+                val fullThumbPath = thumb.photo.local?.path?.takeIf { it.isNotBlank() && File(it).exists() }
+                    ?: saveMiniThumbnail(itemId, content.photo.minithumbnail)
                 MediaItemEntity(
-                    id = MediaItemEntity.buildId(chatId, msgId),
+                    id = itemId,
                     chatId = chatId,
                     messageId = msgId,
                     telegramFileId = best.photo.id,
@@ -804,7 +1144,7 @@ class TdLibManager(
                     height = best.height,
                     isOriginalDocument = false,
                     thumbnailFileId = thumb.photo.id,
-                    localThumbnailPath = thumb.photo.local?.path?.takeIf { it.isNotBlank() && File(it).exists() },
+                    localThumbnailPath = fullThumbPath,
                     localFilePath = best.photo.local?.path?.takeIf { it.isNotBlank() && File(it).exists() },
                     caption = caption
                 )
@@ -816,8 +1156,11 @@ class TdLibManager(
                 val mime = video.mimeType.orEmpty().ifBlank { "video/mp4" }
                 val thumbFile = video.thumbnail?.file
                 val vidFile = video.video
+                val itemId = MediaItemEntity.buildId(chatId, msgId)
+                val fullThumbPath = thumbFile?.local?.path?.takeIf { it.isNotBlank() && File(it).exists() }
+                    ?: saveMiniThumbnail(itemId, video.minithumbnail)
                 MediaItemEntity(
-                    id = MediaItemEntity.buildId(chatId, msgId),
+                    id = itemId,
                     chatId = chatId,
                     messageId = msgId,
                     telegramFileId = vidFile.id,
@@ -833,13 +1176,26 @@ class TdLibManager(
                     height = video.height,
                     isOriginalDocument = false,
                     thumbnailFileId = thumbFile?.id ?: 0,
-                    localThumbnailPath = thumbFile?.local?.path?.takeIf { it.isNotBlank() && File(it).exists() },
+                    localThumbnailPath = fullThumbPath,
                     localFilePath = vidFile.local?.path?.takeIf { it.isNotBlank() && File(it).exists() },
                     caption = caption
                 )
             }
             else -> null
         }
+    }
+
+    private fun saveMiniThumbnail(itemId: String, mini: TdApi.Minithumbnail?): String? {
+        val bytes = mini?.data ?: return null
+        if (bytes.isEmpty()) return null
+        return runCatching {
+            val outFile = File(File(tdlibDir, "thumbnails"), "mini_${itemId.replace('/', '_')}.jpg")
+            if (!outFile.exists() || outFile.length() == 0L) {
+                outFile.parentFile?.mkdirs()
+                outFile.writeBytes(bytes)
+            }
+            outFile.absolutePath
+        }.getOrNull()
     }
 
     private fun requireClient(): TdClient =
@@ -857,5 +1213,12 @@ class TdLibManager(
         const val PHOTOS_VAULT_TITLE = "TeleVault Photos"
         const val TAG_PHOTOS_VAULT = "televault:photos_vault"
         const val TAG_DRIVE_FOLDER = "televault:folder"
+        // Telegram server upload caps: 4000 × 512 KiB (Standard) and 8000 × 512 KiB (Premium)
+        const val MAX_UPLOAD_BYTES_STANDARD = 2_097_152_000L
+        const val MAX_UPLOAD_BYTES_PREMIUM = 4_194_304_000L
+        // Split parts stay safely under 2 GB so both Standard and Premium accounts can handle them
+        const val SPLIT_PART_SIZE_BYTES = 1_992_294_400L
+        // Prefetch window for smooth ExoPlayer streaming over TDLib byte ranges
+        const val STREAM_PREFETCH_BYTES = 4L * 1024L * 1024L
     }
 }

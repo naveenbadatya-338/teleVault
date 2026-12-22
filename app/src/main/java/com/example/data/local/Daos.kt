@@ -65,20 +65,38 @@ interface MediaItemDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(items: List<MediaItemEntity>)
 
+    @Query("SELECT * FROM media_items WHERE chatId = :chatId")
+    suspend fun getAllByChat(chatId: Long): List<MediaItemEntity>
+
     @Query("UPDATE media_items SET localFilePath = :path WHERE telegramFileId = :fileId")
     suspend fun updateLocalFilePath(fileId: Int, path: String)
 
     @Query("UPDATE media_items SET localThumbnailPath = :path WHERE thumbnailFileId = :fileId")
     suspend fun updateLocalThumbnailPath(fileId: Int, path: String)
 
+    @Query("UPDATE media_items SET localThumbnailPath = :path WHERE id = :id")
+    suspend fun updateLocalThumbnailPathById(id: String, path: String)
+
     @Query("UPDATE media_items SET displayName = :newName, caption = :newCaption WHERE id = :id")
     suspend fun updateDisplayName(id: String, newName: String, newCaption: String)
+
+    @Query("UPDATE media_items SET isFavorite = :isFavorite WHERE id = :id")
+    suspend fun setFavorite(id: String, isFavorite: Boolean)
+
+    @Query("UPDATE media_items SET isFavorite = :isFavorite WHERE id IN (:ids)")
+    suspend fun setFavorites(ids: List<String>, isFavorite: Boolean)
+
+    @Query("SELECT * FROM media_items WHERE chatId = :chatId AND displayName = :displayName AND fileSizeBytes = :fileSizeBytes LIMIT 1")
+    suspend fun findDuplicate(chatId: Long, displayName: String, fileSizeBytes: Long): MediaItemEntity?
 
     @Query("UPDATE media_items SET localThumbnailPath = NULL")
     suspend fun clearThumbnailPaths()
 
     @Query("DELETE FROM media_items WHERE id = :id")
     suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM media_items WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<String>)
 
     @Query("DELETE FROM media_items WHERE chatId = :chatId AND messageId IN (:messageIds)")
     suspend fun deleteMessages(chatId: Long, messageIds: List<Long>)

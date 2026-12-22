@@ -22,6 +22,6 @@ class TeleVaultApplication : Application() {
         credentialStore = SecureCredentialStore(this)
         database = TeleVaultDatabase.getInstance(this)
         tdLibManager = TdLibManager(this, credentialStore, database)
-        uploadQueueManager = UploadQueueManager(this, tdLibManager, credentialStore)
+        uploadQueueManager = UploadQueueManager(this, tdLibManager, credentialStore, database)
     }
 }

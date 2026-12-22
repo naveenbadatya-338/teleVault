@@ -1,8 +1,12 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.border
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -19,16 +23,30 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SelectAll
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -36,8 +54,13 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -54,6 +77,7 @@ import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.local.MediaItemEntity
 import com.example.ui.viewmodel.PhotoDateGroup
+import com.example.ui.viewmodel.PhotoFilter
 import com.example.util.Formatters
 import java.io.File
 
@@ -62,92 +86,226 @@ fun PhotosScreen(
     photoGroups: List<PhotoDateGroup>,
     allPhotoItems: List<MediaItemEntity>,
     searchQuery: String,
+    activeFilter: PhotoFilter,
     isSyncing: Boolean,
     onSearchChange: (String) -> Unit,
+    onFilterChange: (PhotoFilter) -> Unit,
     onRefresh: () -> Unit,
-    onRequestThumbnail: (Int) -> Unit,
+    onRequestThumbnail: (MediaItemEntity) -> Unit,
     onOpenMedia: (MediaItemEntity) -> Unit,
+    onBatchFavorite: (List<MediaItemEntity>, Boolean) -> Unit,
+    onBatchShare: (List<MediaItemEntity>) -> Unit,
+    onBatchMove: (List<MediaItemEntity>) -> Unit,
+    onBatchDelete: (List<MediaItemEntity>) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var showBatchDeleteConfirm by remember { mutableStateOf(false) }
+    val inSelectionMode = selectedIds.isNotEmpty()
+
+    if (inSelectionMode) {
+        BackHandler { selectedIds = emptySet() }
+    }
+
+    val visibleItems = remember(photoGroups) { photoGroups.flatMap { it.items } }
+    val selectedItems = remember(visibleItems, selectedIds) {
+        visibleItems.filter { it.id in selectedIds }
+    }
+
+    LaunchedEffect(visibleItems) {
+        val valid = visibleItems.map { it.id }.toSet()
+        if (selectedIds.any { it !in valid }) {
+            selectedIds = selectedIds.intersect(valid)
+        }
+    }
+
     Column(modifier = modifier.fillMaxSize()) {
-        // Header with title + sync status
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 20.dp, end = 8.dp, top = 12.dp, bottom = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Column {
-                Text(
-                    text = stringResource(R.string.app_name),
-                    style = MaterialTheme.typography.headlineSmall,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-                Text(
-                    text = "${allPhotoItems.size} item${if (allPhotoItems.size == 1) "" else "s"} in Photos Vault",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            IconButton(
-                onClick = onRefresh,
-                enabled = !isSyncing,
-                modifier = Modifier.testTag("refresh_photos_button")
+        if (inSelectionMode) {
+            // Multi-select contextual top action bar
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer,
+                tonalElevation = 2.dp,
+                modifier = Modifier.fillMaxWidth()
             ) {
-                if (isSyncing) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(20.dp),
-                        strokeWidth = 2.dp
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(
+                        onClick = { selectedIds = emptySet() },
+                        modifier = Modifier.testTag("selection_clear_button")
+                    ) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Cancel selection")
+                    }
+                    Text(
+                        text = "${selectedItems.size} selected",
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.weight(1f)
                     )
-                } else {
+                    IconButton(
+                        onClick = {
+                            selectedIds = if (selectedIds.size == visibleItems.size) {
+                                emptySet()
+                            } else {
+                                visibleItems.map { it.id }.toSet()
+                            }
+                        },
+                        modifier = Modifier.testTag("selection_select_all_button")
+                    ) {
+                        Icon(Icons.Rounded.SelectAll, contentDescription = "Select all")
+                    }
+                    val allFav = selectedItems.isNotEmpty() && selectedItems.all { it.isFavorite }
+                    IconButton(
+                        onClick = {
+                            onBatchFavorite(selectedItems, !allFav)
+                            selectedIds = emptySet()
+                        },
+                        modifier = Modifier.testTag("selection_favorite_button")
+                    ) {
+                        Icon(
+                            imageVector = if (allFav) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                            contentDescription = "Toggle favorite",
+                            tint = if (allFav) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            onBatchShare(selectedItems)
+                            selectedIds = emptySet()
+                        },
+                        modifier = Modifier.testTag("selection_share_button")
+                    ) {
+                        Icon(Icons.Rounded.Share, contentDescription = "Share selected")
+                    }
+                    IconButton(
+                        onClick = {
+                            onBatchMove(selectedItems)
+                            selectedIds = emptySet()
+                        },
+                        modifier = Modifier.testTag("selection_move_button")
+                    ) {
+                        Icon(Icons.AutoMirrored.Rounded.DriveFileMove, contentDescription = "Move to Drive folder")
+                    }
+                    IconButton(
+                        onClick = { showBatchDeleteConfirm = true },
+                        modifier = Modifier.testTag("selection_delete_button")
+                    ) {
+                        Icon(
+                            Icons.Rounded.Delete,
+                            contentDescription = "Delete selected",
+                            tint = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            }
+        } else {
+            // Standard header with title + sync
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 20.dp, end = 8.dp, top = 12.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column {
+                    Text(
+                        text = stringResource(R.string.app_name),
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                    Text(
+                        text = "${allPhotoItems.size} item${if (allPhotoItems.size == 1) "" else "s"} in Photos Vault",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                IconButton(
+                    onClick = onRefresh,
+                    enabled = !isSyncing,
+                    modifier = Modifier.testTag("refresh_photos_button")
+                ) {
+                    if (isSyncing) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.dp
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "Sync Photos Vault"
+                        )
+                    }
+                }
+            }
+
+            // Compact pill search bar
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = onSearchChange,
+                placeholder = { Text(stringResource(R.string.search_photos_hint)) },
+                leadingIcon = {
                     Icon(
-                        imageVector = Icons.Rounded.Refresh,
-                        contentDescription = "Sync Photos Vault"
+                        imageVector = Icons.Rounded.Search,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                },
+                trailingIcon = {
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(onClick = { onSearchChange("") }) {
+                            Icon(imageVector = Icons.Rounded.Close, contentDescription = "Clear search")
+                        }
+                    }
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(28.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    unfocusedBorderColor = Color.Transparent,
+                    focusedBorderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp)
+                    .testTag("photos_search_input")
+            )
+
+            // Filter Chips (All / Photos / Videos / Favorites)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                PhotoFilter.entries.forEach { filter ->
+                    val selected = activeFilter == filter
+                    FilterChip(
+                        selected = selected,
+                        onClick = { onFilterChange(filter) },
+                        label = { Text(filter.label) },
+                        leadingIcon = if (filter == PhotoFilter.FAVORITES) {
+                            {
+                                Icon(
+                                    imageVector = if (selected) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        } else null,
+                        modifier = Modifier.testTag("photo_filter_${filter.name.lowercase()}")
                     )
                 }
             }
         }
 
-        // Compact pill search bar
-        OutlinedTextField(
-            value = searchQuery,
-            onValueChange = onSearchChange,
-            placeholder = { Text(stringResource(R.string.search_photos_hint)) },
-            leadingIcon = {
-                Icon(
-                    imageVector = Icons.Rounded.Search,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            },
-            trailingIcon = {
-                if (searchQuery.isNotEmpty()) {
-                    IconButton(onClick = { onSearchChange("") }) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Clear search"
-                        )
-                    }
-                }
-            },
-            singleLine = true,
-            shape = RoundedCornerShape(28.dp),
-            colors = OutlinedTextFieldDefaults.colors(
-                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                unfocusedBorderColor = Color.Transparent,
-                focusedBorderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
-            ),
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 8.dp)
-                .testTag("photos_search_input")
-        )
-
         if (photoGroups.isEmpty()) {
             PhotosEmptyState(
-                isSearching = searchQuery.isNotBlank(),
+                isSearching = searchQuery.isNotBlank() || activeFilter != PhotoFilter.ALL,
+                activeFilter = activeFilter,
                 isSyncing = isSyncing
             )
         } else {
@@ -192,10 +350,22 @@ fun PhotosScreen(
                                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
                                         rowItems.forEach { item ->
+                                            val isSelected = item.id in selectedIds
                                             PhotoGridTile(
                                                 item = item,
+                                                inSelectionMode = inSelectionMode,
+                                                isSelected = isSelected,
                                                 onRequestThumbnail = onRequestThumbnail,
-                                                onClick = { onOpenMedia(item) },
+                                                onClick = {
+                                                    if (inSelectionMode) {
+                                                        selectedIds = if (isSelected) selectedIds - item.id else selectedIds + item.id
+                                                    } else {
+                                                        onOpenMedia(item)
+                                                    }
+                                                },
+                                                onLongClick = {
+                                                    selectedIds = if (isSelected) selectedIds - item.id else selectedIds + item.id
+                                                },
                                                 modifier = Modifier.weight(1f)
                                             )
                                         }
@@ -211,35 +381,72 @@ fun PhotosScreen(
             }
         }
     }
+
+    if (showBatchDeleteConfirm) {
+        AlertDialog(
+            onDismissRequest = { showBatchDeleteConfirm = false },
+            icon = { Icon(Icons.Rounded.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+            title = { Text("Delete ${selectedItems.size} item(s)?") },
+            text = { Text("These items will be permanently removed from your private Telegram Photos Vault.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showBatchDeleteConfirm = false
+                        val toDelete = selectedItems
+                        selectedIds = emptySet()
+                        onBatchDelete(toDelete)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    )
+                ) {
+                    Text(stringResource(R.string.delete))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBatchDeleteConfirm = false }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            }
+        )
+    }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PhotoGridTile(
     item: MediaItemEntity,
-    onRequestThumbnail: (Int) -> Unit,
+    inSelectionMode: Boolean,
+    isSelected: Boolean,
+    onRequestThumbnail: (MediaItemEntity) -> Unit,
     onClick: () -> Unit,
+    onLongClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val thumbPath = item.localThumbnailPath?.takeIf { File(it).exists() }
         ?: item.localFilePath?.takeIf { item.isImage && File(it).exists() }
 
-    LaunchedEffect(item.id, thumbPath) {
+    LaunchedEffect(item.id, thumbPath, item.localFilePath) {
         if (thumbPath == null) {
-            when {
-                item.thumbnailFileId > 0 -> onRequestThumbnail(item.thumbnailFileId)
-                item.isImage && item.telegramFileId > 0 && item.fileSizeBytes <= 10L * 1024 * 1024 -> {
-                    onRequestThumbnail(item.telegramFileId)
-                }
-            }
+            onRequestThumbnail(item)
         }
     }
 
     Box(
         modifier = modifier
             .aspectRatio(1f)
-            .clip(RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(if (isSelected) 16.dp else 10.dp))
+            .then(
+                if (isSelected) {
+                    Modifier.border(3.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(16.dp))
+                } else Modifier
+            )
             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-            .clickable(onClick = onClick)
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick
+            )
             .testTag("photo_tile_${item.messageId}")
     ) {
         if (thumbPath != null) {
@@ -263,8 +470,38 @@ private fun PhotoGridTile(
             }
         }
 
+        if (isSelected) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.22f))
+            )
+        }
+
+        if (inSelectionMode) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(6.dp)
+                    .size(24.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (isSelected) MaterialTheme.colorScheme.primary
+                        else Color.Black.copy(alpha = 0.45f)
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = if (isSelected) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                    contentDescription = if (isSelected) "Selected" else "Not selected",
+                    tint = Color.White,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+
         // Subtle scrim for readable badges
-        if (item.isVideo || item.isOriginalDocument) {
+        if (item.isVideo || item.isOriginalDocument || item.isFavorite) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -305,6 +542,18 @@ private fun PhotoGridTile(
             }
         }
 
+        if (item.isFavorite) {
+            Icon(
+                imageVector = Icons.Rounded.Favorite,
+                contentDescription = "Favorite",
+                tint = Color.White,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(6.dp)
+                    .size(15.dp)
+            )
+        }
+
         if (item.isOriginalDocument) {
             Surface(
                 color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.88f),
@@ -339,6 +588,7 @@ private fun PhotoGridTile(
 @Composable
 private fun PhotosEmptyState(
     isSearching: Boolean,
+    activeFilter: PhotoFilter,
     isSyncing: Boolean
 ) {
     Column(
@@ -361,7 +611,8 @@ private fun PhotosEmptyState(
         Text(
             text = when {
                 isSyncing -> "Syncing your Photos Vault…"
-                isSearching -> "No matching photos"
+                activeFilter == PhotoFilter.FAVORITES -> "No favorites yet"
+                isSearching -> "No matching items"
                 else -> stringResource(R.string.photos_empty_title)
             },
             style = MaterialTheme.typography.titleLarge,
@@ -371,7 +622,8 @@ private fun PhotosEmptyState(
         Text(
             text = when {
                 isSyncing -> "Checking your private Telegram channel for backed-up media."
-                isSearching -> "Try a different filename keyword."
+                activeFilter == PhotoFilter.FAVORITES -> "Tap the heart icon while viewing or selecting photos to pin them here."
+                isSearching -> "Try a different filter or search keyword."
                 else -> stringResource(R.string.photos_empty_body)
             },
             style = MaterialTheme.typography.bodyMedium,

@@ -28,6 +28,21 @@ class SecureCredentialStore(context: Context) {
     )
     val uploadAsOriginalDocument: StateFlow<Boolean> = _uploadAsOriginalDocument.asStateFlow()
 
+    private val _appLockEnabled = MutableStateFlow(
+        prefs.getBoolean(KEY_APP_LOCK_ENABLED, false)
+    )
+    val appLockEnabled: StateFlow<Boolean> = _appLockEnabled.asStateFlow()
+
+    private val _biometricEnabled = MutableStateFlow(
+        prefs.getBoolean(KEY_BIOMETRIC_ENABLED, true)
+    )
+    val biometricEnabled: StateFlow<Boolean> = _biometricEnabled.asStateFlow()
+
+    private val _hasPin = MutableStateFlow(
+        !prefs.getString(KEY_PIN_HASH, null).isNullOrBlank()
+    )
+    val hasPinFlow: StateFlow<Boolean> = _hasPin.asStateFlow()
+
     fun saveApiCredentials(apiId: Int, apiHash: String) {
         val encryptedId = encrypt(apiId.toString())
         val encryptedHash = encrypt(apiHash.trim())
@@ -68,12 +83,68 @@ class SecureCredentialStore(context: Context) {
         _uploadAsOriginalDocument.value = enabled
     }
 
+    fun hasPin(): Boolean = !prefs.getString(KEY_PIN_HASH, null).isNullOrBlank()
+
+    fun savePin(pin: String) {
+        val saltBytes = ByteArray(16)
+        java.security.SecureRandom().nextBytes(saltBytes)
+        val saltB64 = Base64.encodeToString(saltBytes, Base64.NO_WRAP)
+        val digestHex = hashPin(pin, saltBytes)
+        prefs.edit()
+            .putString(KEY_PIN_SALT, encrypt(saltB64))
+            .putString(KEY_PIN_HASH, encrypt(digestHex))
+            .putBoolean(KEY_APP_LOCK_ENABLED, true)
+            .apply()
+        _hasPin.value = true
+        _appLockEnabled.value = true
+    }
+
+    fun verifyPin(pin: String): Boolean {
+        val encSalt = prefs.getString(KEY_PIN_SALT, null) ?: return false
+        val encHash = prefs.getString(KEY_PIN_HASH, null) ?: return false
+        return runCatching {
+            val saltBytes = Base64.decode(decrypt(encSalt), Base64.NO_WRAP)
+            val expectedHex = decrypt(encHash)
+            hashPin(pin, saltBytes) == expectedHex
+        }.getOrDefault(false)
+    }
+
+    fun setAppLockEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_APP_LOCK_ENABLED, enabled).apply()
+        _appLockEnabled.value = enabled
+    }
+
+    fun setBiometricEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_BIOMETRIC_ENABLED, enabled).apply()
+        _biometricEnabled.value = enabled
+    }
+
+    fun disableAppLockAndClearPin() {
+        prefs.edit()
+            .putBoolean(KEY_APP_LOCK_ENABLED, false)
+            .remove(KEY_PIN_HASH)
+            .remove(KEY_PIN_SALT)
+            .apply()
+        _appLockEnabled.value = false
+        _hasPin.value = false
+    }
+
+    private fun hashPin(pin: String, salt: ByteArray): String {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        md.update(salt)
+        val digest = md.digest(pin.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
     /**
      * Cryptographically wipes saved Telegram API keys, session flag, and vault references.
      */
     fun clearAll() {
         prefs.edit().clear().apply()
         _uploadAsOriginalDocument.value = true
+        _appLockEnabled.value = false
+        _biometricEnabled.value = true
+        _hasPin.value = false
         runCatching {
             val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
             if (keyStore.containsAlias(KEY_ALIAS)) {
@@ -140,6 +211,10 @@ class SecureCredentialStore(context: Context) {
         private const val KEY_IS_AUTHENTICATED = "is_authenticated"
         private const val KEY_PHOTOS_VAULT_CHAT_ID = "photos_vault_chat_id"
         private const val KEY_UPLOAD_AS_ORIGINAL = "upload_as_original_document"
+        private const val KEY_APP_LOCK_ENABLED = "app_lock_enabled"
+        private const val KEY_BIOMETRIC_ENABLED = "biometric_enabled"
+        private const val KEY_PIN_HASH = "enc_pin_hash"
+        private const val KEY_PIN_SALT = "enc_pin_salt"
     }
 }
 
