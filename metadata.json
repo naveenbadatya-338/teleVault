@@ -1,0 +1,6 @@
+{
+  "name": "TeleVault",
+  "description": "Cloud photo gallery and personal file drive backed by private Telegram channels via TDLib.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
