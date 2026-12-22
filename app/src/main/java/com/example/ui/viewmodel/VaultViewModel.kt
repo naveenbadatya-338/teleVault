@@ -184,14 +184,18 @@ class VaultViewModel(
         _messages.tryEmit("Added ${uris.size} item(s) to upload queue")
     }
 
-    fun enqueueFilesToFolder(uris: List<Uri>, folder: DriveFolderEntity) {
+    fun enqueueFilesToFolder(
+        uris: List<Uri>,
+        folder: DriveFolderEntity,
+        forceDocument: Boolean = true
+    ) {
         uploadQueueManager.enqueueUris(
             uris = uris,
             targetChatId = folder.chatId,
             targetFolderName = folder.title,
-            forceDocument = true
+            forceDocument = forceDocument
         )
-        _messages.tryEmit("Uploading ${uris.size} file(s) to \"${folder.title}\"")
+        _messages.tryEmit("Uploading ${uris.size} item(s) to \"${folder.title}\"")
     }
 
     fun retryUpload(taskId: String) = uploadQueueManager.retryTask(taskId)

@@ -135,7 +135,16 @@ fun MainAppScaffold(
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 30)
     ) { uris ->
         if (uris.isNotEmpty()) {
-            vaultViewModel.enqueuePhotosToVault(uris)
+            val activeFolder = if (currentTab == TeleVaultTab.DRIVE) selectedFolder else null
+            if (activeFolder != null) {
+                vaultViewModel.enqueueFilesToFolder(
+                    uris = uris,
+                    folder = activeFolder,
+                    forceDocument = false
+                )
+            } else {
+                vaultViewModel.enqueuePhotosToVault(uris)
+            }
         }
     }
 
@@ -143,9 +152,9 @@ fun MainAppScaffold(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         if (uris.isNotEmpty()) {
-            val activeFolder = selectedFolder
+            val activeFolder = if (currentTab == TeleVaultTab.DRIVE) selectedFolder else null
             if (activeFolder != null) {
-                vaultViewModel.enqueueFilesToFolder(uris, activeFolder)
+                vaultViewModel.enqueueFilesToFolder(uris, activeFolder, forceDocument = true)
             } else {
                 pendingDocumentUris = uris
                 showFolderPickerForUpload = true
@@ -352,9 +361,10 @@ fun MainAppScaffold(
     }
 
     if (showUploadSheet) {
+        val activeDriveFolderName = if (currentTab == TeleVaultTab.DRIVE) selectedFolder?.title else null
         UploadPickerBottomSheet(
             uploadAsOriginal = uploadAsOriginal,
-            selectedFolderName = selectedFolder?.title,
+            selectedFolderName = activeDriveFolderName,
             onPickPhotosAndVideos = {
                 photoPickerLauncher.launch(
                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)

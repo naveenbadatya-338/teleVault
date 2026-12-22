@@ -263,7 +263,12 @@ fun UploadPickerBottomSheet(
 
             ListItem(
                 headlineContent = { Text(stringResource(R.string.upload_photos_videos)) },
-                supportingContent = { Text(stringResource(R.string.upload_photos_videos_desc)) },
+                supportingContent = {
+                    Text(
+                        if (!selectedFolderName.isNullOrBlank()) "Upload into \"$selectedFolderName\""
+                        else stringResource(R.string.upload_photos_videos_desc)
+                    )
+                },
                 leadingContent = {
                     Icon(
                         imageVector = Icons.Rounded.PhotoLibrary,
