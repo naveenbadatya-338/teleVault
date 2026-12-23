@@ -55,5 +55,9 @@
     <string name="retry">Retry</string>
     <string name="dismiss">Dismiss</string>
     <string name="search_files_hint">Search folders and files…</string>
-    <string name="search_photos_hint">Search photos by filename…</string>
+    <string name="search_photos_hint">Search photos by filename or caption…</string>
+    <string name="shortcut_upload_short">Upload</string>
+    <string name="shortcut_upload_long">Upload to TeleVault</string>
+    <string name="shortcut_camera_short">Camera</string>
+    <string name="shortcut_camera_long">Capture directly to Vault</string>
 </resources>

@@ -1,13 +1,19 @@
 package com.example.ui
 
 import android.Manifest
+import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.provider.DocumentsContract
+import android.provider.MediaStore
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.FileProvider
+import java.io.File
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -54,21 +60,28 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.BuildConfig
 import com.example.R
+import com.example.data.local.DriveFolderEntity
 import com.example.data.local.MediaItemEntity
 import com.example.ui.components.ChooseTargetFolderDialog
 import com.example.ui.components.DuplicateFilesDialog
 import com.example.ui.components.IncomingShareDestinationSheet
 import com.example.ui.components.LargeFilesDialog
 import com.example.ui.components.MoveToFolderDialog
+import com.example.ui.components.UpdateAvailableDialog
 import com.example.ui.components.UploadPickerBottomSheet
 import com.example.ui.components.UploadQueueBar
 import com.example.ui.screens.AccountScreen
+import com.example.ui.screens.AppLockScreen
 import com.example.ui.screens.DriveScreen
+import com.example.ui.screens.FilePreviewScreen
 import com.example.ui.screens.MediaViewerScreen
 import com.example.ui.screens.PhotosScreen
+import com.example.ui.screens.TrashScreen
 import com.example.ui.viewmodel.VaultViewModel
 import com.example.util.FileHelpers
+import androidx.compose.ui.graphics.toArgb
 import kotlinx.coroutines.launch
 
 enum class TeleVaultTab(
@@ -88,7 +101,9 @@ fun MainAppScaffold(
     vaultViewModel: VaultViewModel,
     onSignOut: () -> Unit,
     incomingSharedUris: List<Uri> = emptyList(),
-    onConsumeIncomingSharedUris: () -> Unit = {}
+    onConsumeIncomingSharedUris: () -> Unit = {},
+    quickAction: String? = null,
+    onConsumeQuickAction: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -120,6 +135,33 @@ fun MainAppScaffold(
     val appLockEnabled by vaultViewModel.appLockEnabled.collectAsStateWithLifecycle()
     val biometricEnabled by vaultViewModel.biometricEnabled.collectAsStateWithLifecycle()
     val hasPin by vaultViewModel.hasPin.collectAsStateWithLifecycle()
+    val autoLockTimeoutSec by vaultViewModel.autoLockTimeoutSec.collectAsStateWithLifecycle()
+    val flagSecureEnabled by vaultViewModel.flagSecureEnabled.collectAsStateWithLifecycle()
+    val e2eeEnabled by vaultViewModel.e2eeEnabled.collectAsStateWithLifecycle()
+    val hasE2eePassphrase by vaultViewModel.hasE2eePassphrase.collectAsStateWithLifecycle()
+    val themeMode by vaultViewModel.themeMode.collectAsStateWithLifecycle()
+    val dynamicColorEnabled by vaultViewModel.dynamicColorEnabled.collectAsStateWithLifecycle()
+    val wifiOnlyUploads by vaultViewModel.wifiOnlyUploads.collectAsStateWithLifecycle()
+    val cacheLimitMb by vaultViewModel.cacheLimitMb.collectAsStateWithLifecycle()
+    val autoBackupEnabled by vaultViewModel.autoBackupEnabled.collectAsStateWithLifecycle()
+    val autoBackupWifiOnly by vaultViewModel.autoBackupWifiOnly.collectAsStateWithLifecycle()
+    val autoBackupChargingOnly by vaultViewModel.autoBackupChargingOnly.collectAsStateWithLifecycle()
+    val isScanningBackup by vaultViewModel.isScanningBackup.collectAsStateWithLifecycle()
+    val backupStats by vaultViewModel.backupStats.collectAsStateWithLifecycle()
+    val storageStats by vaultViewModel.storageStats.collectAsStateWithLifecycle()
+    val existingDuplicates by vaultViewModel.existingDuplicates.collectAsStateWithLifecycle()
+    val trashedItems by vaultViewModel.trashedItems.collectAsStateWithLifecycle()
+    val trashedCount by vaultViewModel.trashedCount.collectAsStateWithLifecycle()
+    val isUploadPaused by vaultViewModel.isUploadPaused.collectAsStateWithLifecycle()
+    val updateInfo by vaultViewModel.updateInfo.collectAsStateWithLifecycle()
+    val isCheckingUpdate by vaultViewModel.isCheckingUpdate.collectAsStateWithLifecycle()
+
+    var showTrashScreen by remember { mutableStateOf(false) }
+    var previewDocItem by remember { mutableStateOf<MediaItemEntity?>(null) }
+    var previewDocPath by remember { mutableStateOf<String?>(null) }
+    var previewDocLoading by remember { mutableStateOf(false) }
+    var pendingLockedFolder by remember { mutableStateOf<DriveFolderEntity?>(null) }
+    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
 
     var currentTab by rememberSaveable { mutableStateOf(TeleVaultTab.PHOTOS) }
     var showUploadSheet by remember { mutableStateOf(false) }
@@ -213,6 +255,143 @@ fun MainAppScaffold(
         }
     }
 
+    val folderTreeLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            ensureNotificationPermissionIfNeeded()
+            val resolver = context.contentResolver
+            val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            val folderName = treeDocId.substringAfterLast(':').substringAfterLast('/').ifBlank { "Uploaded Folder" }
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, treeDocId)
+            val fileUris = mutableListOf<Uri>()
+            runCatching {
+                resolver.query(
+                    childrenUri,
+                    arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_MIME_TYPE),
+                    null, null, null
+                )?.use { cursor ->
+                    val idCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                    val mimeCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                    while (cursor.moveToNext()) {
+                        val mime = cursor.getString(mimeCol).orEmpty()
+                        if (mime != DocumentsContract.Document.MIME_TYPE_DIR) {
+                            val docId = cursor.getString(idCol)
+                            fileUris += DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                        }
+                    }
+                }
+            }
+            vaultViewModel.enqueueFolderTree(fileUris, folderName)
+        }
+    }
+
+    val takePhotoLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { ok ->
+        val uri = pendingCameraUri
+        pendingCameraUri = null
+        if (ok && uri != null) {
+            ensureNotificationPermissionIfNeeded()
+            vaultViewModel.enqueuePhotosToVault(listOf(uri))
+        }
+    }
+
+    val captureVideoLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CaptureVideo()
+    ) { ok ->
+        val uri = pendingCameraUri
+        pendingCameraUri = null
+        if (ok && uri != null) {
+            ensureNotificationPermissionIfNeeded()
+            vaultViewModel.enqueuePhotosToVault(listOf(uri))
+        }
+    }
+
+    val exportIndexLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { destUri ->
+        if (destUri != null) vaultViewModel.exportVaultIndex(context, destUri)
+    }
+
+    val importIndexLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { srcUri ->
+        if (srcUri != null) vaultViewModel.importVaultIndex(context, srcUri)
+    }
+
+    val mediaPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        if (results.values.any { it }) {
+            vaultViewModel.scanCameraRoll(context)
+        } else {
+            vaultViewModel.emitMessage("Media permission required to scan camera roll.")
+        }
+    }
+
+    val freeUpSpaceLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            vaultViewModel.emitMessage("Freed up local space for backed-up items!")
+            vaultViewModel.scanCameraRoll(context)
+        }
+    }
+
+    val launchCameraPhoto: () -> Unit = {
+        val dir = File(context.cacheDir, "camera").apply { mkdirs() }
+        val file = File(dir, "IMG_${System.currentTimeMillis()}.jpg")
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        pendingCameraUri = uri
+        takePhotoLauncher.launch(uri)
+    }
+
+    val launchCameraVideo: () -> Unit = {
+        val dir = File(context.cacheDir, "camera").apply { mkdirs() }
+        val file = File(dir, "VID_${System.currentTimeMillis()}.mp4")
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        pendingCameraUri = uri
+        captureVideoLauncher.launch(uri)
+    }
+
+    val requestMediaScan: () -> Unit = {
+        val perms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
+        } else {
+            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+        val granted = perms.any {
+            ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+        }
+        if (granted) vaultViewModel.scanCameraRoll(context)
+        else mediaPermissionLauncher.launch(perms)
+    }
+
+    val handleOpenDocumentPreview: (MediaItemEntity) -> Unit = { item ->
+        previewDocItem = item
+        previewDocPath = null
+        previewDocLoading = true
+        scope.launch {
+            val local = vaultViewModel.downloadAndMergeToCache(context, item)
+            previewDocPath = local
+            previewDocLoading = false
+        }
+    }
+
+    LaunchedEffect(quickAction) {
+        when (quickAction) {
+            QuickUploadTileService.ACTION_QUICK_UPLOAD -> {
+                showUploadSheet = true
+                onConsumeQuickAction()
+            }
+            QuickUploadTileService.ACTION_QUICK_CAMERA -> {
+                launchCameraPhoto()
+                onConsumeQuickAction()
+            }
+        }
+    }
+
     LaunchedEffect(Unit) {
         vaultViewModel.messages.collect { msg ->
             snackbarHostState.showSnackbar(msg)
@@ -294,6 +473,9 @@ fun MainAppScaffold(
                     Column {
                         UploadQueueBar(
                             tasks = uploadTasks,
+                            isPaused = isUploadPaused,
+                            onPauseAll = vaultViewModel::pauseUploads,
+                            onResumeAll = vaultViewModel::resumeUploads,
                             onCancel = vaultViewModel::cancelUpload,
                             onRetry = vaultViewModel::retryUpload,
                             onDismiss = vaultViewModel::dismissUpload,
@@ -361,6 +543,9 @@ fun MainAppScaffold(
                         if (useNavRail) {
                             UploadQueueBar(
                                 tasks = uploadTasks,
+                                isPaused = isUploadPaused,
+                                onPauseAll = vaultViewModel::pauseUploads,
+                                onResumeAll = vaultViewModel::resumeUploads,
                                 onCancel = vaultViewModel::cancelUpload,
                                 onRetry = vaultViewModel::retryUpload,
                                 onDismiss = vaultViewModel::dismissUpload,
@@ -407,7 +592,13 @@ fun MainAppScaffold(
                                     if (active != null) vaultViewModel.refreshFolder(active.chatId)
                                     else vaultViewModel.refreshAll()
                                 },
-                                onOpenFolder = vaultViewModel::openFolder,
+                                onOpenFolder = { folder ->
+                                    if (folder.isLocked && hasPin) {
+                                        pendingLockedFolder = folder
+                                    } else {
+                                        vaultViewModel.openFolder(folder)
+                                    }
+                                },
                                 onCloseFolder = vaultViewModel::closeFolder,
                                 onCreateFolder = vaultViewModel::createFolder,
                                 onRenameFolder = vaultViewModel::renameFolder,
@@ -422,7 +613,16 @@ fun MainAppScaffold(
                                     viewerList = selectedFolderItems.filter { it.isImage || it.isVideo }
                                     viewerItem = clicked
                                 },
-                                onRequestThumbnail = vaultViewModel::requestThumbnailForItem
+                                onRequestThumbnail = vaultViewModel::requestThumbnailForItem,
+                                trashedCount = trashedCount,
+                                onOpenTrash = { showTrashScreen = true },
+                                onToggleFolderLock = vaultViewModel::toggleFolderLock,
+                                onPreviewDocument = handleOpenDocumentPreview,
+                                onForwardToSaved = vaultViewModel::forwardToSavedMessages,
+                                onBatchShare = handleBatchShare,
+                                onBatchMove = { items -> itemsPendingMove = items },
+                                onBatchFavorite = { items -> vaultViewModel.setFavoritesBatch(items, true) },
+                                onBatchDelete = vaultViewModel::deleteItemsBatch
                             )
                             TeleVaultTab.ACCOUNT -> AccountScreen(
                                 user = currentUser,
@@ -439,7 +639,51 @@ fun MainAppScaffold(
                                 onDisableAppLock = vaultViewModel::disableAppLock,
                                 onToggleBiometric = vaultViewModel::toggleBiometric,
                                 onClearCache = vaultViewModel::clearThumbnailCache,
-                                onSignOut = onSignOut
+                                onSignOut = onSignOut,
+                                themeMode = themeMode,
+                                dynamicColorEnabled = dynamicColorEnabled,
+                                onThemeModeChange = vaultViewModel::setThemeMode,
+                                onToggleDynamicColor = vaultViewModel::toggleDynamicColor,
+                                autoLockTimeoutSec = autoLockTimeoutSec,
+                                flagSecureEnabled = flagSecureEnabled,
+                                e2eeEnabled = e2eeEnabled,
+                                hasE2eePassphrase = hasE2eePassphrase,
+                                onAutoLockTimeoutChange = vaultViewModel::setAutoLockTimeoutSec,
+                                onToggleFlagSecure = vaultViewModel::toggleFlagSecure,
+                                onToggleE2ee = vaultViewModel::toggleE2ee,
+                                onSaveE2eePassphrase = vaultViewModel::saveE2eePassphrase,
+                                onClearE2eePassphrase = vaultViewModel::clearE2eePassphrase,
+                                wifiOnlyUploads = wifiOnlyUploads,
+                                cacheLimitMb = cacheLimitMb,
+                                onToggleWifiOnlyUploads = vaultViewModel::toggleWifiOnlyUploads,
+                                onCacheLimitChange = vaultViewModel::setCacheLimitMb,
+                                autoBackupEnabled = autoBackupEnabled,
+                                autoBackupWifiOnly = autoBackupWifiOnly,
+                                autoBackupChargingOnly = autoBackupChargingOnly,
+                                isScanningBackup = isScanningBackup,
+                                backupStats = backupStats,
+                                onToggleAutoBackup = { en -> vaultViewModel.toggleAutoBackup(context, en) },
+                                onToggleAutoBackupWifiOnly = { en -> vaultViewModel.toggleAutoBackupWifiOnly(context, en) },
+                                onToggleAutoBackupChargingOnly = { en -> vaultViewModel.toggleAutoBackupChargingOnly(context, en) },
+                                onScanCameraRoll = requestMediaScan,
+                                onBackupPending = { vaultViewModel.backupPendingCameraRoll(context) },
+                                onFreeUpSpace = {
+                                    val uris = backupStats?.backedUpUris.orEmpty()
+                                    if (uris.isNotEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                        val pi = MediaStore.createDeleteRequest(context.contentResolver, uris.take(50))
+                                        freeUpSpaceLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
+                                    } else {
+                                        vaultViewModel.emitMessage("Free up space requires Android 11+ and backed-up photos.")
+                                    }
+                                },
+                                storageStats = storageStats,
+                                duplicateGroupCount = existingDuplicates.size,
+                                onOpenTrash = { showTrashScreen = true },
+                                onCleanDuplicates = vaultViewModel::cleanUpDuplicates,
+                                onExportIndex = { exportIndexLauncher.launch("televault_index.json") },
+                                onImportIndex = { importIndexLauncher.launch(arrayOf("application/json", "*/*")) },
+                                isCheckingUpdate = isCheckingUpdate,
+                                onCheckUpdates = { vaultViewModel.checkForUpdates(BuildConfig.VERSION_NAME) }
                             )
                         }
                     }
@@ -458,6 +702,8 @@ fun MainAppScaffold(
                 onDownloadItem = handleDownload,
                 onShareItem = handleShare,
                 onToggleFavorite = vaultViewModel::toggleFavorite,
+                onForwardToSaved = { item -> vaultViewModel.forwardToSavedMessages(listOf(item)) },
+                onUpdateCaption = vaultViewModel::updateCaption,
                 onDeleteItem = { item ->
                     vaultViewModel.deleteItem(item)
                     val remaining = viewerList.filterNot { it.id == item.id }
@@ -469,6 +715,54 @@ fun MainAppScaffold(
                 onClose = { viewerItem = null }
             )
         }
+        // Document / Audio / PDF / ZIP Preview overlay
+        previewDocItem?.let { docItem ->
+            FilePreviewScreen(
+                item = docItem,
+                localPath = previewDocPath,
+                isLoading = previewDocLoading,
+                onDownload = { handleDownload(docItem) },
+                onShare = { handleShare(docItem) },
+                onClose = {
+                    previewDocItem = null
+                    previewDocPath = null
+                }
+            )
+        }
+
+        // 30-day Trash / Recycle Bin overlay
+        if (showTrashScreen) {
+            TrashScreen(
+                trashedItems = trashedItems,
+                onRestore = { vaultViewModel.restoreFromTrash(listOf(it)) },
+                onDeleteForever = { vaultViewModel.permanentlyDeleteItems(listOf(it)) },
+                onEmptyTrash = vaultViewModel::emptyTrash,
+                onClose = { showTrashScreen = false }
+            )
+        }
+
+        // Locked folder unlock prompt
+        pendingLockedFolder?.let { lockedFolder ->
+            AppLockScreen(
+                biometricEnabled = biometricEnabled,
+                hasPin = hasPin,
+                onVerifyPin = vaultViewModel::verifyPin,
+                onUnlocked = {
+                    val target = lockedFolder
+                    pendingLockedFolder = null
+                    vaultViewModel.openFolder(target)
+                }
+            )
+        }
+    }
+
+    updateInfo?.let { info ->
+        val primaryArgb = MaterialTheme.colorScheme.primary.toArgb()
+        UpdateAvailableDialog(
+            info = info,
+            onDownload = { url -> FileHelpers.openUrlInCustomTab(context, url, primaryArgb) },
+            onDismiss = vaultViewModel::dismissUpdateDialog
+        )
     }
 
     if (showUploadSheet) {
@@ -484,6 +778,9 @@ fun MainAppScaffold(
             onPickDocuments = {
                 documentPickerLauncher.launch(arrayOf("*/*"))
             },
+            onCapturePhoto = launchCameraPhoto,
+            onCaptureVideo = launchCameraVideo,
+            onUploadFolder = { folderTreeLauncher.launch(null) },
             onDismiss = { showUploadSheet = false }
         )
     }

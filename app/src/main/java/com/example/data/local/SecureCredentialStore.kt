@@ -14,9 +14,15 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+enum class ThemeMode(val label: String) {
+    SYSTEM("System"),
+    LIGHT("Light"),
+    DARK("Dark")
+}
+
 /**
- * Hardware-backed Android Keystore AES-256-GCM storage for sensitive Telegram API credentials
- * and session preferences. Never stores plaintext api_id or api_hash on disk.
+ * Hardware-backed Android Keystore AES-256-GCM storage for sensitive Telegram API credentials,
+ * optional E2EE passphrase, and session preferences. Never stores plaintext secrets on disk.
  */
 class SecureCredentialStore(context: Context) {
 
@@ -42,6 +48,63 @@ class SecureCredentialStore(context: Context) {
         !prefs.getString(KEY_PIN_HASH, null).isNullOrBlank()
     )
     val hasPinFlow: StateFlow<Boolean> = _hasPin.asStateFlow()
+
+    private val _autoLockTimeoutSec = MutableStateFlow(
+        prefs.getInt(KEY_AUTO_LOCK_TIMEOUT_SEC, 5)
+    )
+    val autoLockTimeoutSec: StateFlow<Int> = _autoLockTimeoutSec.asStateFlow()
+
+    private val _flagSecureEnabled = MutableStateFlow(
+        prefs.getBoolean(KEY_FLAG_SECURE, false)
+    )
+    val flagSecureEnabled: StateFlow<Boolean> = _flagSecureEnabled.asStateFlow()
+
+    private val _themeMode = MutableStateFlow(
+        runCatching {
+            ThemeMode.valueOf(prefs.getString(KEY_THEME_MODE, ThemeMode.SYSTEM.name) ?: ThemeMode.SYSTEM.name)
+        }.getOrDefault(ThemeMode.SYSTEM)
+    )
+    val themeMode: StateFlow<ThemeMode> = _themeMode.asStateFlow()
+
+    private val _dynamicColorEnabled = MutableStateFlow(
+        prefs.getBoolean(KEY_DYNAMIC_COLOR, true)
+    )
+    val dynamicColorEnabled: StateFlow<Boolean> = _dynamicColorEnabled.asStateFlow()
+
+    private val _wifiOnlyUploads = MutableStateFlow(
+        prefs.getBoolean(KEY_WIFI_ONLY_UPLOADS, false)
+    )
+    val wifiOnlyUploads: StateFlow<Boolean> = _wifiOnlyUploads.asStateFlow()
+
+    private val _cacheLimitMb = MutableStateFlow(
+        prefs.getInt(KEY_CACHE_LIMIT_MB, 0)
+    )
+    val cacheLimitMb: StateFlow<Int> = _cacheLimitMb.asStateFlow()
+
+    private val _autoBackupEnabled = MutableStateFlow(
+        prefs.getBoolean(KEY_AUTO_BACKUP_ENABLED, false)
+    )
+    val autoBackupEnabled: StateFlow<Boolean> = _autoBackupEnabled.asStateFlow()
+
+    private val _autoBackupWifiOnly = MutableStateFlow(
+        prefs.getBoolean(KEY_AUTO_BACKUP_WIFI_ONLY, true)
+    )
+    val autoBackupWifiOnly: StateFlow<Boolean> = _autoBackupWifiOnly.asStateFlow()
+
+    private val _autoBackupChargingOnly = MutableStateFlow(
+        prefs.getBoolean(KEY_AUTO_BACKUP_CHARGING_ONLY, false)
+    )
+    val autoBackupChargingOnly: StateFlow<Boolean> = _autoBackupChargingOnly.asStateFlow()
+
+    private val _e2eeEnabled = MutableStateFlow(
+        prefs.getBoolean(KEY_E2EE_ENABLED, false)
+    )
+    val e2eeEnabled: StateFlow<Boolean> = _e2eeEnabled.asStateFlow()
+
+    private val _hasE2eePassphrase = MutableStateFlow(
+        !prefs.getString(KEY_E2EE_PASSPHRASE, null).isNullOrBlank()
+    )
+    val hasE2eePassphrase: StateFlow<Boolean> = _hasE2eePassphrase.asStateFlow()
 
     fun saveApiCredentials(apiId: Int, apiHash: String) {
         val encryptedId = encrypt(apiId.toString())
@@ -129,6 +192,81 @@ class SecureCredentialStore(context: Context) {
         _hasPin.value = false
     }
 
+    fun setAutoLockTimeoutSec(seconds: Int) {
+        prefs.edit().putInt(KEY_AUTO_LOCK_TIMEOUT_SEC, seconds).apply()
+        _autoLockTimeoutSec.value = seconds
+    }
+
+    fun setFlagSecureEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_FLAG_SECURE, enabled).apply()
+        _flagSecureEnabled.value = enabled
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        prefs.edit().putString(KEY_THEME_MODE, mode.name).apply()
+        _themeMode.value = mode
+    }
+
+    fun setDynamicColorEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_DYNAMIC_COLOR, enabled).apply()
+        _dynamicColorEnabled.value = enabled
+    }
+
+    fun setWifiOnlyUploads(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_WIFI_ONLY_UPLOADS, enabled).apply()
+        _wifiOnlyUploads.value = enabled
+    }
+
+    fun setCacheLimitMb(limitMb: Int) {
+        prefs.edit().putInt(KEY_CACHE_LIMIT_MB, limitMb.coerceAtLeast(0)).apply()
+        _cacheLimitMb.value = limitMb.coerceAtLeast(0)
+    }
+
+    fun setAutoBackupEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_BACKUP_ENABLED, enabled).apply()
+        _autoBackupEnabled.value = enabled
+    }
+
+    fun setAutoBackupWifiOnly(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_BACKUP_WIFI_ONLY, enabled).apply()
+        _autoBackupWifiOnly.value = enabled
+    }
+
+    fun setAutoBackupChargingOnly(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_BACKUP_CHARGING_ONLY, enabled).apply()
+        _autoBackupChargingOnly.value = enabled
+    }
+
+    fun saveE2eePassphrase(passphrase: String) {
+        val cleaned = passphrase.trim()
+        if (cleaned.isEmpty()) return
+        prefs.edit()
+            .putString(KEY_E2EE_PASSPHRASE, encrypt(cleaned))
+            .putBoolean(KEY_E2EE_ENABLED, true)
+            .apply()
+        _hasE2eePassphrase.value = true
+        _e2eeEnabled.value = true
+    }
+
+    fun getE2eePassphrase(): String? {
+        val enc = prefs.getString(KEY_E2EE_PASSPHRASE, null) ?: return null
+        return runCatching { decrypt(enc) }.getOrNull()?.takeIf { it.isNotEmpty() }
+    }
+
+    fun setE2eeEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_E2EE_ENABLED, enabled).apply()
+        _e2eeEnabled.value = enabled
+    }
+
+    fun clearE2eePassphrase() {
+        prefs.edit()
+            .remove(KEY_E2EE_PASSPHRASE)
+            .putBoolean(KEY_E2EE_ENABLED, false)
+            .apply()
+        _hasE2eePassphrase.value = false
+        _e2eeEnabled.value = false
+    }
+
     private fun hashPin(pin: String, salt: ByteArray): String {
         val md = java.security.MessageDigest.getInstance("SHA-256")
         md.update(salt)
@@ -137,7 +275,7 @@ class SecureCredentialStore(context: Context) {
     }
 
     /**
-     * Cryptographically wipes saved Telegram API keys, session flag, and vault references.
+     * Cryptographically wipes saved Telegram API keys, session flag, E2EE key, and vault references.
      */
     fun clearAll() {
         prefs.edit().clear().apply()
@@ -145,6 +283,17 @@ class SecureCredentialStore(context: Context) {
         _appLockEnabled.value = false
         _biometricEnabled.value = true
         _hasPin.value = false
+        _autoLockTimeoutSec.value = 5
+        _flagSecureEnabled.value = false
+        _themeMode.value = ThemeMode.SYSTEM
+        _dynamicColorEnabled.value = true
+        _wifiOnlyUploads.value = false
+        _cacheLimitMb.value = 0
+        _autoBackupEnabled.value = false
+        _autoBackupWifiOnly.value = true
+        _autoBackupChargingOnly.value = false
+        _e2eeEnabled.value = false
+        _hasE2eePassphrase.value = false
         runCatching {
             val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
             if (keyStore.containsAlias(KEY_ALIAS)) {
@@ -215,6 +364,17 @@ class SecureCredentialStore(context: Context) {
         private const val KEY_BIOMETRIC_ENABLED = "biometric_enabled"
         private const val KEY_PIN_HASH = "enc_pin_hash"
         private const val KEY_PIN_SALT = "enc_pin_salt"
+        private const val KEY_AUTO_LOCK_TIMEOUT_SEC = "auto_lock_timeout_sec"
+        private const val KEY_FLAG_SECURE = "flag_secure_enabled"
+        private const val KEY_THEME_MODE = "theme_mode"
+        private const val KEY_DYNAMIC_COLOR = "dynamic_color_enabled"
+        private const val KEY_WIFI_ONLY_UPLOADS = "wifi_only_uploads"
+        private const val KEY_CACHE_LIMIT_MB = "cache_limit_mb"
+        private const val KEY_AUTO_BACKUP_ENABLED = "auto_backup_enabled"
+        private const val KEY_AUTO_BACKUP_WIFI_ONLY = "auto_backup_wifi_only"
+        private const val KEY_AUTO_BACKUP_CHARGING_ONLY = "auto_backup_charging_only"
+        private const val KEY_E2EE_ENABLED = "e2ee_enabled"
+        private const val KEY_E2EE_PASSPHRASE = "enc_e2ee_passphrase"
     }
 }
 

@@ -5,14 +5,17 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.model.AuthState
 import com.example.ui.MainAppScaffold
+import com.example.ui.QuickUploadTileService
 import com.example.ui.screens.AppLockScreen
 import com.example.ui.screens.OnboardingScreen
 import com.example.ui.theme.TeleVaultTheme
@@ -23,6 +26,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 class MainActivity : FragmentActivity() {
 
     private val sharedUrisState = MutableStateFlow<List<Uri>>(emptyList())
+    private val quickActionState = MutableStateFlow<String?>(null)
     private val isUnlockedState = MutableStateFlow(true)
     private var lastStoppedElapsedMs: Long = 0L
 
@@ -33,13 +37,25 @@ class MainActivity : FragmentActivity() {
         val app = application as TeleVaultApplication
         if (savedInstanceState == null) {
             isUnlockedState.value = !app.credentialStore.appLockEnabled.value
-            handleShareIntent(intent)
+            handleIncomingIntent(intent)
         } else {
             isUnlockedState.value = savedInstanceState.getBoolean(KEY_IS_UNLOCKED, !app.credentialStore.appLockEnabled.value)
         }
 
         setContent {
-            TeleVaultTheme {
+            val themeMode by app.credentialStore.themeMode.collectAsStateWithLifecycle()
+            val dynamicColor by app.credentialStore.dynamicColorEnabled.collectAsStateWithLifecycle()
+            val flagSecure by app.credentialStore.flagSecureEnabled.collectAsStateWithLifecycle()
+
+            LaunchedEffect(flagSecure) {
+                if (flagSecure) {
+                    window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            }
+
+            TeleVaultTheme(themeMode = themeMode, dynamicColor = dynamicColor) {
                 val authViewModel: AuthViewModel = viewModel(
                     factory = AuthViewModel.Factory(app.tdLibManager, app.credentialStore)
                 )
@@ -58,6 +74,7 @@ class MainActivity : FragmentActivity() {
                 val hasPin by vaultViewModel.hasPin.collectAsStateWithLifecycle()
                 val isUnlocked by isUnlockedState.collectAsStateWithLifecycle()
                 val incomingSharedUris by sharedUrisState.collectAsStateWithLifecycle()
+                val quickAction by quickActionState.collectAsStateWithLifecycle()
 
                 if (authState is AuthState.Ready) {
                     if (appLockEnabled && !isUnlocked) {
@@ -75,7 +92,9 @@ class MainActivity : FragmentActivity() {
                                 authViewModel.signOut()
                             },
                             incomingSharedUris = incomingSharedUris,
-                            onConsumeIncomingSharedUris = { sharedUrisState.value = emptyList() }
+                            onConsumeIncomingSharedUris = { sharedUrisState.value = emptyList() },
+                            quickAction = quickAction,
+                            onConsumeQuickAction = { quickActionState.value = null }
                         )
                     }
                 } else {
@@ -96,7 +115,7 @@ class MainActivity : FragmentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleShareIntent(intent)
+        handleIncomingIntent(intent)
     }
 
     override fun onStop() {
@@ -108,8 +127,9 @@ class MainActivity : FragmentActivity() {
         super.onStart()
         val app = application as TeleVaultApplication
         if (lastStoppedElapsedMs > 0L && app.credentialStore.appLockEnabled.value) {
+            val timeoutMs = app.credentialStore.autoLockTimeoutSec.value.toLong() * 1000L
             val awayMs = SystemClock.elapsedRealtime() - lastStoppedElapsedMs
-            if (awayMs > RELOCK_TIMEOUT_MS) {
+            if (awayMs >= timeoutMs) {
                 isUnlockedState.value = false
             }
         }
@@ -120,8 +140,16 @@ class MainActivity : FragmentActivity() {
         outState.putBoolean(KEY_IS_UNLOCKED, isUnlockedState.value)
     }
 
-    private fun handleShareIntent(intent: Intent?) {
+    private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
+        when (intent.action) {
+            QuickUploadTileService.ACTION_QUICK_UPLOAD,
+            QuickUploadTileService.ACTION_QUICK_CAMERA -> {
+                quickActionState.value = intent.action
+                intent.action = Intent.ACTION_MAIN
+                return
+            }
+        }
         val extracted: List<Uri> = when (intent.action) {
             Intent.ACTION_SEND -> {
                 val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -152,6 +180,5 @@ class MainActivity : FragmentActivity() {
 
     private companion object {
         const val KEY_IS_UNLOCKED = "key_is_unlocked"
-        const val RELOCK_TIMEOUT_MS = 5_000L
     }
 }

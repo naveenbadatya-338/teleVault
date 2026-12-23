@@ -32,20 +32,28 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.ForwardToInbox
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import kotlinx.coroutines.delay
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -90,6 +98,8 @@ fun MediaViewerScreen(
     onShareItem: (MediaItemEntity) -> Unit,
     onToggleFavorite: (MediaItemEntity) -> Unit,
     onDeleteItem: (MediaItemEntity) -> Unit,
+    onForwardToSaved: (MediaItemEntity) -> Unit = {},
+    onUpdateCaption: (MediaItemEntity, String) -> Unit = { _, _ -> },
     resolveSplitParts: (MediaItemEntity) -> List<MediaItemEntity> = { listOf(it) },
     onReadFileRange: suspend (Int, Long, Int, () -> Boolean) -> ByteArray? = { _, _, _, _ -> null },
     onClose: () -> Unit
@@ -105,6 +115,17 @@ fun MediaViewerScreen(
 
     var showInfoSheet by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var slideshowPlaying by remember { mutableStateOf(false) }
+    var playbackSpeed by remember { mutableFloatStateOf(1f) }
+    var showSpeedMenu by remember { mutableStateOf(false) }
+
+    LaunchedEffect(slideshowPlaying, pagerState.currentPage, items.size) {
+        if (slideshowPlaying && items.size > 1) {
+            delay(3500L)
+            val next = (pagerState.currentPage + 1) % items.size
+            pagerState.animateScrollToPage(next)
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -140,7 +161,8 @@ fun MediaViewerScreen(
                     onReadFileRange = onReadFileRange,
                     thumbnailPath = thumbPath,
                     downloadState = dlState,
-                    isActive = page == pagerState.currentPage
+                    isActive = page == pagerState.currentPage,
+                    playbackSpeed = playbackSpeed
                 )
             } else {
                 ZoomableImagePage(
@@ -191,6 +213,32 @@ fun MediaViewerScreen(
                         maxLines = 1
                     )
                 }
+                if (currentItem.isVideo) {
+                    Box {
+                        IconButton(onClick = { showSpeedMenu = true }) {
+                            Icon(Icons.Rounded.Speed, contentDescription = "Playback speed", tint = Color.White)
+                        }
+                        DropdownMenu(expanded = showSpeedMenu, onDismissRequest = { showSpeedMenu = false }) {
+                            listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f).forEach { speed ->
+                                DropdownMenuItem(
+                                    text = { Text("${speed}x${if (playbackSpeed == speed) " ✓" else ""}") },
+                                    onClick = {
+                                        playbackSpeed = speed
+                                        showSpeedMenu = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+                } else if (items.size > 1) {
+                    IconButton(onClick = { slideshowPlaying = !slideshowPlaying }) {
+                        Icon(
+                            imageVector = if (slideshowPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            contentDescription = if (slideshowPlaying) "Pause slideshow" else "Start slideshow",
+                            tint = if (slideshowPlaying) MaterialTheme.colorScheme.primary else Color.White
+                        )
+                    }
+                }
                 IconButton(
                     onClick = { onToggleFavorite(currentItem) },
                     modifier = Modifier.testTag("viewer_favorite_button")
@@ -236,6 +284,12 @@ fun MediaViewerScreen(
                     testTag = "viewer_share_button"
                 )
                 ViewerActionButton(
+                    icon = Icons.Rounded.ForwardToInbox,
+                    label = "Saved",
+                    onClick = { onForwardToSaved(currentItem) },
+                    testTag = "viewer_forward_button"
+                )
+                ViewerActionButton(
                     icon = Icons.Rounded.Download,
                     label = stringResource(R.string.download),
                     onClick = { onDownloadItem(currentItem) },
@@ -252,6 +306,28 @@ fun MediaViewerScreen(
     }
 
     if (showInfoSheet) {
+        var captionDraft by remember(currentItem.id) { mutableStateOf(currentItem.caption) }
+        val exifInfo = remember(currentItem.localFilePath) {
+            val path = currentItem.localFilePath?.takeIf { File(it).exists() }
+            if (path != null && currentItem.isImage) {
+                runCatching {
+                    val exif = android.media.ExifInterface(path)
+                    buildList {
+                        exif.getAttribute(android.media.ExifInterface.TAG_MAKE)?.let { make ->
+                            val model = exif.getAttribute(android.media.ExifInterface.TAG_MODEL).orEmpty()
+                            add("Camera" to "$make $model".trim())
+                        }
+                        exif.getAttribute(android.media.ExifInterface.TAG_F_NUMBER)?.let { add("Aperture" to "f/$it") }
+                        exif.getAttribute(android.media.ExifInterface.TAG_EXPOSURE_TIME)?.let { add("Exposure" to "${it}s") }
+                        exif.getAttribute(android.media.ExifInterface.TAG_ISO_SPEED_RATINGS)?.let { add("ISO" to it) }
+                        val latLong = FloatArray(2)
+                        if (exif.getLatLong(latLong)) {
+                            add("GPS" to String.format(java.util.Locale.US, "%.5f, %.5f", latLong[0], latLong[1]))
+                        }
+                    }
+                }.getOrDefault(emptyList())
+            } else emptyList()
+        }
         ModalBottomSheet(onDismissRequest = { showInfoSheet = false }) {
             Column(
                 modifier = Modifier
@@ -277,11 +353,30 @@ fun MediaViewerScreen(
                 InfoRow(
                     "Storage mode",
                     when {
+                        currentItem.isEncrypted -> "End-to-end encrypted (.tvenc)"
                         currentParts.size > 1 -> "Seamless multi-part stream (${currentParts.size} Telegram parts)"
                         currentItem.isOriginalDocument -> "Original uncompressed Document"
                         else -> "Standard Telegram media"
                     }
                 )
+                exifInfo.forEach { (k, v) -> InfoRow(k, v) }
+                OutlinedTextField(
+                    value = captionDraft,
+                    onValueChange = { captionDraft = it },
+                    label = { Text("Caption / Search tag") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = false,
+                    maxLines = 3
+                )
+                Button(
+                    onClick = {
+                        onUpdateCaption(currentItem, captionDraft)
+                        showInfoSheet = false
+                    },
+                    modifier = Modifier.align(Alignment.End)
+                ) {
+                    Text("Save caption")
+                }
             }
         }
     }
@@ -444,7 +539,8 @@ private fun VideoViewerPage(
     onReadFileRange: suspend (Int, Long, Int, () -> Boolean) -> ByteArray?,
     thumbnailPath: String?,
     downloadState: DownloadProgressState?,
-    isActive: Boolean
+    isActive: Boolean,
+    playbackSpeed: Float = 1f
 ) {
     val context = LocalContext.current
     val isStreamingSplit = splitParts.size > 1
@@ -470,6 +566,9 @@ private fun VideoViewerPage(
             }
             LaunchedEffect(isActive) {
                 exoPlayer.playWhenReady = isActive
+            }
+            LaunchedEffect(playbackSpeed) {
+                exoPlayer.setPlaybackSpeed(playbackSpeed)
             }
             DisposableEffect(exoPlayer) {
                 onDispose { exoPlayer.release() }
@@ -509,6 +608,9 @@ private fun VideoViewerPage(
             }
             LaunchedEffect(isActive) {
                 exoPlayer.playWhenReady = isActive
+            }
+            LaunchedEffect(playbackSpeed) {
+                exoPlayer.setPlaybackSpeed(playbackSpeed)
             }
             DisposableEffect(exoPlayer) {
                 onDispose { exoPlayer.release() }

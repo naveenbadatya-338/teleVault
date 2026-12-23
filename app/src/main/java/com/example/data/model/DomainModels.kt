@@ -82,7 +82,12 @@ data class UploadTask(
     val splitOriginalMime: String = "",
     val splitTotalBytes: Long = 0L,
     val captionOverride: String? = null,
-    val thumbnailPathOverride: String? = null
+    val thumbnailPathOverride: String? = null,
+    val speedBytesPerSec: Long = 0L,
+    val etaSeconds: Long = -1L,
+    val isPaused: Boolean = false,
+    val waitingForWifi: Boolean = false,
+    val isEncryptedUpload: Boolean = false
 ) {
     val isSplitPart: Boolean get() = partCount > 1
 
@@ -104,3 +109,36 @@ data class DownloadProgressState(
     val progress: Float
         get() = if (totalBytes > 0L) (bytesDownloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
 }
+
+data class FolderStorageStat(
+    val chatId: Long,
+    val title: String,
+    val isPhotosVault: Boolean,
+    val itemCount: Int,
+    val totalBytes: Long
+)
+
+data class StorageStats(
+    val totalBytes: Long = 0L,
+    val photosBytes: Long = 0L,
+    val videosBytes: Long = 0L,
+    val docsBytes: Long = 0L,
+    val totalItems: Int = 0,
+    val trashedCount: Int = 0,
+    val folderStats: List<FolderStorageStat> = emptyList()
+)
+
+data class UpdateInfo(
+    val latestVersion: String,
+    val releaseUrl: String,
+    val apkDownloadUrl: String?,
+    val notes: String
+)
+
+data class VaultBackupStats(
+    val deviceTotalCount: Int = 0,
+    val alreadyBackedUpCount: Int = 0,
+    val pendingCount: Int = 0,
+    val backedUpUris: List<Uri> = emptyList(),
+    val pendingUris: List<Uri> = emptyList()
+)

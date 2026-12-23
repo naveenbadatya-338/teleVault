@@ -17,6 +17,9 @@ interface DriveFolderDao {
     @Query("SELECT * FROM drive_folders WHERE chatId = :chatId LIMIT 1")
     suspend fun getFolderById(chatId: Long): DriveFolderEntity?
 
+    @Query("SELECT * FROM drive_folders ORDER BY isPhotosVault DESC, title COLLATE NOCASE ASC")
+    suspend fun getAllFolders(): List<DriveFolderEntity>
+
     @Query("SELECT COUNT(*) FROM drive_folders WHERE isPhotosVault = 0")
     fun observeFolderCount(): Flow<Int>
 
@@ -29,6 +32,9 @@ interface DriveFolderDao {
     @Query("UPDATE drive_folders SET itemCount = :count, lastSyncedAt = :syncedAt WHERE chatId = :chatId")
     suspend fun updateStats(chatId: Long, count: Int, syncedAt: Long)
 
+    @Query("UPDATE drive_folders SET isLocked = :locked WHERE chatId = :chatId")
+    suspend fun setLocked(chatId: Long, locked: Boolean)
+
     @Query("DELETE FROM drive_folders WHERE chatId = :chatId")
     suspend fun deleteByChatId(chatId: Long)
 
@@ -38,20 +44,38 @@ interface DriveFolderDao {
 
 @Dao
 interface MediaItemDao {
-    @Query("SELECT * FROM media_items WHERE chatId = :chatId ORDER BY dateAddedEpochSec DESC, messageId DESC")
+    @Query("SELECT * FROM media_items WHERE chatId = :chatId AND isTrashed = 0 ORDER BY dateAddedEpochSec DESC, messageId DESC")
     fun observeItemsByChat(chatId: Long): Flow<List<MediaItemEntity>>
 
-    @Query("SELECT * FROM media_items WHERE chatId = :chatId AND (isImage = 1 OR isVideo = 1) ORDER BY dateAddedEpochSec DESC, messageId DESC")
+    @Query("SELECT * FROM media_items WHERE chatId = :chatId AND isTrashed = 0 AND (isImage = 1 OR isVideo = 1) ORDER BY dateAddedEpochSec DESC, messageId DESC")
     fun observeGalleryItems(chatId: Long): Flow<List<MediaItemEntity>>
 
-    @Query("SELECT * FROM media_items WHERE displayName LIKE '%' || :query || '%' ORDER BY dateAddedEpochSec DESC")
+    @Query("SELECT * FROM media_items WHERE isTrashed = 0 ORDER BY dateAddedEpochSec DESC, messageId DESC")
+    fun observeAllActiveItems(): Flow<List<MediaItemEntity>>
+
+    @Query("SELECT * FROM media_items WHERE isTrashed = 0")
+    suspend fun getAllActiveItems(): List<MediaItemEntity>
+
+    @Query("SELECT * FROM media_items")
+    suspend fun getAllItems(): List<MediaItemEntity>
+
+    @Query("SELECT * FROM media_items WHERE isTrashed = 1 ORDER BY trashedAtEpochSec DESC")
+    fun observeTrashedItems(): Flow<List<MediaItemEntity>>
+
+    @Query("SELECT * FROM media_items WHERE isTrashed = 1 AND trashedAtEpochSec > 0 AND trashedAtEpochSec <= :cutoffEpochSec")
+    suspend fun getExpiredTrashedItems(cutoffEpochSec: Long): List<MediaItemEntity>
+
+    @Query("SELECT * FROM media_items WHERE isTrashed = 0 AND (displayName LIKE '%' || :query || '%' OR caption LIKE '%' || :query || '%') ORDER BY dateAddedEpochSec DESC")
     fun searchAllItems(query: String): Flow<List<MediaItemEntity>>
 
-    @Query("SELECT COUNT(*) FROM media_items WHERE chatId = :chatId")
+    @Query("SELECT COUNT(*) FROM media_items WHERE chatId = :chatId AND isTrashed = 0")
     suspend fun countByChat(chatId: Long): Int
 
-    @Query("SELECT COUNT(*) FROM media_items WHERE isImage = 1 OR isVideo = 1")
+    @Query("SELECT COUNT(*) FROM media_items WHERE isTrashed = 0 AND (isImage = 1 OR isVideo = 1)")
     fun observeTotalMediaCount(): Flow<Int>
+
+    @Query("SELECT COUNT(*) FROM media_items WHERE isTrashed = 1")
+    fun observeTrashedCount(): Flow<Int>
 
     @Query("SELECT * FROM media_items WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): MediaItemEntity?
@@ -80,14 +104,23 @@ interface MediaItemDao {
     @Query("UPDATE media_items SET displayName = :newName, caption = :newCaption WHERE id = :id")
     suspend fun updateDisplayName(id: String, newName: String, newCaption: String)
 
+    @Query("UPDATE media_items SET caption = :caption WHERE id = :id")
+    suspend fun updateCaption(id: String, caption: String)
+
     @Query("UPDATE media_items SET isFavorite = :isFavorite WHERE id = :id")
     suspend fun setFavorite(id: String, isFavorite: Boolean)
 
     @Query("UPDATE media_items SET isFavorite = :isFavorite WHERE id IN (:ids)")
     suspend fun setFavorites(ids: List<String>, isFavorite: Boolean)
 
-    @Query("SELECT * FROM media_items WHERE chatId = :chatId AND displayName = :displayName AND fileSizeBytes = :fileSizeBytes LIMIT 1")
+    @Query("UPDATE media_items SET isTrashed = :trashed, trashedAtEpochSec = :trashedAtEpochSec WHERE id IN (:ids)")
+    suspend fun setTrashed(ids: List<String>, trashed: Boolean, trashedAtEpochSec: Long)
+
+    @Query("SELECT * FROM media_items WHERE isTrashed = 0 AND chatId = :chatId AND displayName = :displayName AND fileSizeBytes = :fileSizeBytes LIMIT 1")
     suspend fun findDuplicate(chatId: Long, displayName: String, fileSizeBytes: Long): MediaItemEntity?
+
+    @Query("SELECT * FROM media_items WHERE isTrashed = 0 AND displayName = :displayName AND fileSizeBytes = :fileSizeBytes LIMIT 1")
+    suspend fun findAnyBackupMatch(displayName: String, fileSizeBytes: Long): MediaItemEntity?
 
     @Query("UPDATE media_items SET localThumbnailPath = NULL")
     suspend fun clearThumbnailPaths()

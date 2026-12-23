@@ -11,7 +11,8 @@ data class DriveFolderEntity(
     val isPhotosVault: Boolean = false,
     val itemCount: Int = 0,
     val lastSyncedAt: Long = 0L,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val isLocked: Boolean = false
 )
 
 @Entity(tableName = "media_items")
@@ -35,7 +36,10 @@ data class MediaItemEntity(
     val localThumbnailPath: String? = null,
     val localFilePath: String? = null,
     val caption: String = "",
-    val isFavorite: Boolean = false
+    val isFavorite: Boolean = false,
+    val isTrashed: Boolean = false,
+    val trashedAtEpochSec: Long = 0L,
+    val isEncrypted: Boolean = false
 ) {
     companion object {
         fun buildId(chatId: Long, messageId: Long): String = "${chatId}_${messageId}"

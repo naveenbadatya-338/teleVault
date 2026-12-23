@@ -19,16 +19,21 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudUpload
+import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -62,10 +67,14 @@ import com.example.data.model.UploadTask
 import com.example.data.telegram.LargeFileInfo
 import com.example.data.telegram.TdLibManager
 import com.example.util.Formatters
+import com.example.util.NetworkUtils
 
 @Composable
 fun UploadQueueBar(
     tasks: List<UploadTask>,
+    isPaused: Boolean = false,
+    onPauseAll: () -> Unit = {},
+    onResumeAll: () -> Unit = {},
     onCancel: (String) -> Unit,
     onRetry: (String) -> Unit,
     onDismiss: (String) -> Unit,
@@ -154,8 +163,16 @@ fun UploadQueueBar(
                     Text(
                         text = "${(overallProgress * 100).toInt()}%",
                         style = MaterialTheme.typography.labelMedium,
-                        modifier = Modifier.padding(end = 4.dp)
+                        modifier = Modifier.padding(end = 2.dp)
                     )
+                    if (activeCount > 0) {
+                        IconButton(onClick = { if (isPaused) onResumeAll() else onPauseAll() }) {
+                            Icon(
+                                imageVector = if (isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                                contentDescription = if (isPaused) "Resume uploads" else "Pause uploads"
+                            )
+                        }
+                    }
                     IconButton(onClick = { expanded = !expanded }) {
                         Icon(
                             imageVector = if (expanded) Icons.Rounded.ExpandMore else Icons.Rounded.ExpandLess,
@@ -193,18 +210,23 @@ fun UploadQueueBar(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                    val speedLabel = NetworkUtils.formatSpeed(task.speedBytesPerSec)
+                                    val etaLabel = NetworkUtils.formatEta(task.etaSeconds)
+                                    val extra = listOf(speedLabel, etaLabel).filter { it.isNotBlank() }.joinToString(" • ")
                                     val subtitle = when (task.status) {
-                                        UploadStatus.QUEUED -> {
-                                            if (task.isSplitPart) "Queued • Part ${task.partIndex}/${task.partCount}"
-                                            else "Queued • ${task.targetFolderName}"
+                                        UploadStatus.QUEUED -> when {
+                                            task.waitingForWifi -> "Waiting for Wi-Fi • ${task.targetFolderName}"
+                                            task.isPaused -> "Paused • ${task.targetFolderName}"
+                                            task.isSplitPart -> "Queued • Part ${task.partIndex}/${task.partCount}"
+                                            else -> "Queued • ${task.targetFolderName}"
                                         }
                                         UploadStatus.UPLOADING -> when {
                                             task.isStaging && task.isSplitPart -> "Preparing part ${task.partIndex}/${task.partCount} (${Formatters.formatBytes(task.totalBytes)})…"
                                             task.isStaging -> "Preparing file (${Formatters.formatBytes(task.totalBytes)})…"
-                                            task.isSplitPart -> "Part ${task.partIndex}/${task.partCount} • ${Formatters.formatBytes(task.bytesUploaded)} / ${Formatters.formatBytes(task.totalBytes)}"
-                                            else -> "${Formatters.formatBytes(task.bytesUploaded)} / ${Formatters.formatBytes(task.totalBytes)}"
+                                            task.isSplitPart -> "Part ${task.partIndex}/${task.partCount} • ${Formatters.formatBytes(task.bytesUploaded)} / ${Formatters.formatBytes(task.totalBytes)}${if (extra.isNotBlank()) " • $extra" else ""}"
+                                            else -> "${Formatters.formatBytes(task.bytesUploaded)} / ${Formatters.formatBytes(task.totalBytes)}${if (extra.isNotBlank()) " • $extra" else ""}"
                                         }
-                                        UploadStatus.COMPLETED -> "Saved to ${task.targetFolderName}"
+                                        UploadStatus.COMPLETED -> "Saved to ${task.targetFolderName}${if (task.isEncryptedUpload) " (Encrypted)" else ""}"
                                         UploadStatus.FAILED -> task.errorMessage ?: "Upload failed"
                                     }
                                     Text(
@@ -279,6 +301,9 @@ fun UploadPickerBottomSheet(
     selectedFolderName: String?,
     onPickPhotosAndVideos: () -> Unit,
     onPickDocuments: () -> Unit,
+    onCapturePhoto: () -> Unit = {},
+    onCaptureVideo: () -> Unit = {},
+    onUploadFolder: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     ModalBottomSheet(onDismissRequest = onDismiss) {
@@ -344,6 +369,54 @@ fun UploadPickerBottomSheet(
                         onPickDocuments()
                     }
                     .testTag("pick_documents_option")
+            )
+
+            ListItem(
+                headlineContent = { Text("Upload entire folder") },
+                supportingContent = { Text("Creates a Drive folder and uploads all files inside") },
+                leadingContent = {
+                    Icon(
+                        imageVector = Icons.Rounded.CreateNewFolder,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.secondary
+                    )
+                },
+                modifier = Modifier.clickable {
+                    onDismiss()
+                    onUploadFolder()
+                }
+            )
+
+            ListItem(
+                headlineContent = { Text("Take photo to Vault") },
+                supportingContent = { Text("Captures straight to Telegram without cluttering gallery") },
+                leadingContent = {
+                    Icon(
+                        imageVector = Icons.Rounded.CameraAlt,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                },
+                modifier = Modifier.clickable {
+                    onDismiss()
+                    onCapturePhoto()
+                }
+            )
+
+            ListItem(
+                headlineContent = { Text("Record video to Vault") },
+                supportingContent = { Text("Uploads directly to your vault") },
+                leadingContent = {
+                    Icon(
+                        imageVector = Icons.Rounded.Videocam,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.tertiary
+                    )
+                },
+                modifier = Modifier.clickable {
+                    onDismiss()
+                    onCaptureVideo()
+                }
             )
         }
     }

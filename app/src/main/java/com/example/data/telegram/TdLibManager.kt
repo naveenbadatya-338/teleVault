@@ -11,6 +11,7 @@ import com.example.data.model.DownloadProgressState
 import com.example.data.model.SplitPartMeta
 import com.example.data.model.TelegramUserProfile
 import com.example.util.FileHelpers
+import com.example.util.VaultCrypto
 import io.github.tdlibandroid.ktx.TdClient
 import io.github.tdlibandroid.ktx.TdException
 import kotlinx.coroutines.CoroutineScope
@@ -373,7 +374,8 @@ class TdLibManager(
                             description = description,
                             isPhotosVault = true,
                             itemCount = existing?.itemCount ?: 0,
-                            lastSyncedAt = System.currentTimeMillis()
+                            lastSyncedAt = System.currentTimeMillis(),
+                            isLocked = existing?.isLocked ?: false
                         )
                     }
                     description.contains(TAG_DRIVE_FOLDER) -> {
@@ -384,7 +386,8 @@ class TdLibManager(
                             description = description,
                             isPhotosVault = false,
                             itemCount = existing?.itemCount ?: 0,
-                            lastSyncedAt = System.currentTimeMillis()
+                            lastSyncedAt = System.currentTimeMillis(),
+                            isLocked = existing?.isLocked ?: false
                         )
                     }
                 }
@@ -610,7 +613,10 @@ class TdLibManager(
                     val mergedItem = incoming.copy(
                         localThumbnailPath = localThumb,
                         localFilePath = localFile,
-                        isFavorite = existing?.isFavorite ?: false
+                        isFavorite = existing?.isFavorite ?: false,
+                        isTrashed = existing?.isTrashed ?: false,
+                        trashedAtEpochSec = existing?.trashedAtEpochSec ?: 0L,
+                        isEncrypted = incoming.isEncrypted || (existing?.isEncrypted ?: false)
                     )
                     if (mergedItem.localThumbnailPath == null && mergedItem.thumbnailFileId > 0) {
                         requestThumbnailDownload(mergedItem.thumbnailFileId)
@@ -798,6 +804,77 @@ class TdLibManager(
             database.mediaItemDao().deleteById(item.id)
             updateFolderItemCount(item.chatId)
         }
+    }
+
+    suspend fun updateCaption(item: MediaItemEntity, newCaption: String): Result<Unit> {
+        val cleaned = newCaption.trim()
+        return runCatching {
+            val client = requireClient()
+            val formatted = TdApi.FormattedText(cleaned, emptyArray())
+            client.send(
+                TdApi.EditMessageCaption(
+                    item.chatId,
+                    item.messageId,
+                    null,
+                    formatted,
+                    false
+                )
+            )
+            database.mediaItemDao().updateCaption(item.id, cleaned)
+        }
+    }
+
+    suspend fun forwardToSavedMessages(items: List<MediaItemEntity>): Result<Int> {
+        if (items.isEmpty()) return Result.success(0)
+        return runCatching {
+            val client = requireClient()
+            val myUserId = _currentUser.value?.id?.takeIf { it != 0L }
+                ?: client.send(TdApi.GetMe()).id
+            val byChat = items.groupBy { it.chatId }
+            var total = 0
+            for ((sourceChatId, chatItems) in byChat) {
+                val msgIds = chatItems.map { it.messageId }.toLongArray()
+                client.send(
+                    TdApi.ForwardMessages(
+                        myUserId,
+                        null,
+                        sourceChatId,
+                        msgIds,
+                        null,
+                        false,
+                        false
+                    )
+                )
+                total += chatItems.size
+            }
+            total
+        }
+    }
+
+    suspend fun pruneLocalCache(limitMb: Int): Long = withContext(Dispatchers.IO) {
+        if (limitMb <= 0) return@withContext 0L
+        val limitBytes = limitMb.toLong() * 1024L * 1024L
+        val dirs = listOf(
+            File(tdlibDir, "documents"),
+            File(tdlibDir, "photos"),
+            File(tdlibDir, "videos"),
+            File(tdlibDir, "thumbnails"),
+            File(context.cacheDir, "image_cache")
+        ).filter { it.exists() }
+        val files = dirs.flatMap { dir ->
+            dir.walkTopDown().filter { it.isFile }.toList()
+        }.sortedBy { it.lastModified() }
+        var total = files.sumOf { it.length() }
+        var freed = 0L
+        for (file in files) {
+            if (total <= limitBytes) break
+            val size = file.length()
+            if (runCatching { file.delete() }.getOrDefault(false)) {
+                total -= size
+                freed += size
+            }
+        }
+        freed
     }
 
     fun requestFileDownload(fileId: Int, priority: Int = 16) {
@@ -1064,7 +1141,10 @@ class TdLibManager(
         val merged = item.copy(
             localThumbnailPath = resolvedThumb,
             localFilePath = resolvedFile,
-            isFavorite = existing?.isFavorite ?: false
+            isFavorite = existing?.isFavorite ?: false,
+            isTrashed = existing?.isTrashed ?: false,
+            trashedAtEpochSec = existing?.trashedAtEpochSec ?: 0L,
+            isEncrypted = item.isEncrypted || (existing?.isEncrypted ?: false)
         )
         database.mediaItemDao().upsert(merged)
         if (merged.localThumbnailPath == null && merged.thumbnailFileId > 0) {
@@ -1116,7 +1196,8 @@ class TdLibManager(
                     thumbnailFileId = thumbFile?.id ?: 0,
                     localThumbnailPath = fullThumbPath,
                     localFilePath = docFile.local?.path?.takeIf { it.isNotBlank() && File(it).exists() },
-                    caption = rawCaption
+                    caption = rawCaption,
+                    isEncrypted = VaultCrypto.isEncryptedFileName(doc.fileName) || VaultCrypto.isEncryptedFileName(fileName)
                 )
             }
             is TdApi.MessagePhoto -> {
@@ -1178,6 +1259,31 @@ class TdLibManager(
                     thumbnailFileId = thumbFile?.id ?: 0,
                     localThumbnailPath = fullThumbPath,
                     localFilePath = vidFile.local?.path?.takeIf { it.isNotBlank() && File(it).exists() },
+                    caption = caption
+                )
+            }
+            is TdApi.MessageAudio -> {
+                val audio = content.audio
+                val caption = content.caption?.text.orEmpty().trim()
+                val fileName = caption.ifBlank { audio.fileName.ifBlank { "AUDIO_$msgId.mp3" } }
+                val mime = audio.mimeType.orEmpty().ifBlank { "audio/mpeg" }
+                val audioFile = audio.audio
+                val itemId = MediaItemEntity.buildId(chatId, msgId)
+                MediaItemEntity(
+                    id = itemId,
+                    chatId = chatId,
+                    messageId = msgId,
+                    telegramFileId = audioFile.id,
+                    remoteUniqueId = audioFile.remote?.uniqueId.orEmpty(),
+                    displayName = fileName,
+                    mimeType = mime,
+                    fileSizeBytes = if (audioFile.size > 0) audioFile.size else audioFile.expectedSize,
+                    dateAddedEpochSec = epoch,
+                    isVideo = false,
+                    isImage = false,
+                    durationSec = audio.duration,
+                    isOriginalDocument = true,
+                    localFilePath = audioFile.local?.path?.takeIf { it.isNotBlank() && File(it).exists() },
                     caption = caption
                 )
             }

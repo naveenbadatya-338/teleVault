@@ -64,8 +64,18 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import com.example.BuildConfig
 import com.example.R
+import com.example.data.local.ThemeMode
+import com.example.data.model.StorageStats
 import com.example.data.model.TelegramUserProfile
+import com.example.data.model.VaultBackupStats
+import com.example.ui.components.AppUpdateCard
+import com.example.ui.components.AppearanceSettingsCard
+import com.example.ui.components.CameraRollBackupCard
+import com.example.ui.components.SecurityExtrasCard
+import com.example.ui.components.StorageAndToolsCard
+import com.example.ui.components.TransferAndCacheCard
 import com.example.util.FileHelpers
 import com.example.util.Formatters
 import java.io.File
@@ -87,6 +97,42 @@ fun AccountScreen(
     onToggleBiometric: (Boolean) -> Unit,
     onClearCache: () -> Unit,
     onSignOut: () -> Unit,
+    themeMode: ThemeMode = ThemeMode.SYSTEM,
+    dynamicColorEnabled: Boolean = true,
+    onThemeModeChange: (ThemeMode) -> Unit = {},
+    onToggleDynamicColor: (Boolean) -> Unit = {},
+    autoLockTimeoutSec: Int = 5,
+    flagSecureEnabled: Boolean = false,
+    e2eeEnabled: Boolean = false,
+    hasE2eePassphrase: Boolean = false,
+    onAutoLockTimeoutChange: (Int) -> Unit = {},
+    onToggleFlagSecure: (Boolean) -> Unit = {},
+    onToggleE2ee: (Boolean) -> Unit = {},
+    onSaveE2eePassphrase: (String) -> Unit = {},
+    onClearE2eePassphrase: () -> Unit = {},
+    wifiOnlyUploads: Boolean = false,
+    cacheLimitMb: Int = 0,
+    onToggleWifiOnlyUploads: (Boolean) -> Unit = {},
+    onCacheLimitChange: (Int) -> Unit = {},
+    autoBackupEnabled: Boolean = false,
+    autoBackupWifiOnly: Boolean = true,
+    autoBackupChargingOnly: Boolean = false,
+    isScanningBackup: Boolean = false,
+    backupStats: VaultBackupStats? = null,
+    onToggleAutoBackup: (Boolean) -> Unit = {},
+    onToggleAutoBackupWifiOnly: (Boolean) -> Unit = {},
+    onToggleAutoBackupChargingOnly: (Boolean) -> Unit = {},
+    onScanCameraRoll: () -> Unit = {},
+    onBackupPending: () -> Unit = {},
+    onFreeUpSpace: () -> Unit = {},
+    storageStats: StorageStats = StorageStats(),
+    duplicateGroupCount: Int = 0,
+    onOpenTrash: () -> Unit = {},
+    onCleanDuplicates: () -> Unit = {},
+    onExportIndex: () -> Unit = {},
+    onImportIndex: () -> Unit = {},
+    isCheckingUpdate: Boolean = false,
+    onCheckUpdates: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -387,6 +433,79 @@ fun AccountScreen(
                     }
                 }
             }
+        }
+
+        // Appearance (Theme & Material You)
+        item {
+            AppearanceSettingsCard(
+                themeMode = themeMode,
+                dynamicColorEnabled = dynamicColorEnabled,
+                onThemeModeChange = onThemeModeChange,
+                onToggleDynamicColor = onToggleDynamicColor
+            )
+        }
+
+        // Privacy, Auto-lock Timeout & Optional E2EE
+        item {
+            SecurityExtrasCard(
+                autoLockTimeoutSec = autoLockTimeoutSec,
+                flagSecureEnabled = flagSecureEnabled,
+                e2eeEnabled = e2eeEnabled,
+                hasE2eePassphrase = hasE2eePassphrase,
+                onAutoLockTimeoutChange = onAutoLockTimeoutChange,
+                onToggleFlagSecure = onToggleFlagSecure,
+                onToggleE2ee = onToggleE2ee,
+                onSaveE2eePassphrase = onSaveE2eePassphrase,
+                onClearE2eePassphrase = onClearE2eePassphrase
+            )
+        }
+
+        // Camera-Roll Auto Backup
+        item {
+            CameraRollBackupCard(
+                enabled = autoBackupEnabled,
+                wifiOnly = autoBackupWifiOnly,
+                chargingOnly = autoBackupChargingOnly,
+                isScanning = isScanningBackup,
+                stats = backupStats,
+                onToggleEnabled = onToggleAutoBackup,
+                onToggleWifiOnly = onToggleAutoBackupWifiOnly,
+                onToggleChargingOnly = onToggleAutoBackupChargingOnly,
+                onScanNow = onScanCameraRoll,
+                onBackupPending = onBackupPending,
+                onFreeUpSpace = onFreeUpSpace
+            )
+        }
+
+        // Wi-Fi Only & Cache Limit
+        item {
+            TransferAndCacheCard(
+                wifiOnlyUploads = wifiOnlyUploads,
+                cacheLimitMb = cacheLimitMb,
+                onToggleWifiOnlyUploads = onToggleWifiOnlyUploads,
+                onCacheLimitChange = onCacheLimitChange
+            )
+        }
+
+        // Storage Analyzer, Trash, Duplicate Cleanup & JSON Export/Import
+        item {
+            StorageAndToolsCard(
+                stats = storageStats,
+                duplicateGroupCount = duplicateGroupCount,
+                onOpenTrash = onOpenTrash,
+                onCleanDuplicates = onCleanDuplicates,
+                onExportIndex = onExportIndex,
+                onImportIndex = onImportIndex
+            )
+        }
+
+        // GitHub Releases Update Checker
+        item {
+            AppUpdateCard(
+                currentVersion = BuildConfig.VERSION_NAME,
+                isChecking = isCheckingUpdate,
+                onCheckUpdates = onCheckUpdates
+            )
         }
 
         // API Credentials Reference Card

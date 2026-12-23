@@ -10,6 +10,8 @@ import com.example.data.model.UploadStatus
 import com.example.data.model.UploadTask
 import com.example.util.FileHelpers
 import com.example.util.Formatters
+import com.example.util.NetworkUtils
+import com.example.util.VaultCrypto
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -61,6 +63,10 @@ class UploadQueueManager(
     private val queueChannel = Channel<String>(Channel.UNLIMITED)
     private val cancelledIds = ConcurrentHashMap.newKeySet<String>()
     private val activeWaiters = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
+    private val speedTrackers = ConcurrentHashMap<String, Pair<Long, Long>>() // taskId -> (lastTimeMs, lastBytes)
+
+    private val _isPaused = MutableStateFlow(false)
+    val isPaused: StateFlow<Boolean> = _isPaused.asStateFlow()
 
     private val _tasks = MutableStateFlow<List<UploadTask>>(emptyList())
     val tasks: StateFlow<List<UploadTask>> = _tasks.asStateFlow()
@@ -298,22 +304,60 @@ class UploadQueueManager(
         syncForegroundService()
     }
 
+    fun pauseAll() {
+        _isPaused.value = true
+        _tasks.update { list ->
+            list.map { if (it.status == UploadStatus.QUEUED) it.copy(isPaused = true) else it }
+        }
+    }
+
+    fun resumeAll() {
+        _isPaused.value = false
+        _tasks.update { list ->
+            list.map {
+                if (it.status == UploadStatus.QUEUED) it.copy(isPaused = false, waitingForWifi = false) else it
+            }
+        }
+    }
+
     private suspend fun processTask(taskId: String) {
+        if (cancelledIds.contains(taskId)) return
+        val initialTask = _tasks.value.firstOrNull { it.id == taskId } ?: return
+        if (initialTask.status != UploadStatus.QUEUED) return
+
+        // Wait while paused or on cellular when Wi-Fi-only uploads are enabled
+        while (!cancelledIds.contains(taskId)) {
+            val paused = _isPaused.value
+            val needsWifi = credentialStore.wifiOnlyUploads.value && !NetworkUtils.isOnUnmeteredWifi(context)
+            if (!paused && !needsWifi) break
+            updateTask(taskId) { it.copy(isPaused = paused, waitingForWifi = needsWifi) }
+            delay(2000L)
+        }
         if (cancelledIds.contains(taskId)) return
         val task = _tasks.value.firstOrNull { it.id == taskId } ?: return
         if (task.status != UploadStatus.QUEUED) return
 
-        updateTask(taskId) { it.copy(status = UploadStatus.UPLOADING, isStaging = true, errorMessage = null) }
+        updateTask(taskId) {
+            it.copy(
+                status = UploadStatus.UPLOADING,
+                isStaging = true,
+                isPaused = false,
+                waitingForWifi = false,
+                errorMessage = null
+            )
+        }
         syncForegroundService()
 
         var stagedPath: String? = null
+        var uploadDisplayName = task.displayName
+        var encryptedFlag = false
         try {
-            val isImage: Boolean
-            val isVideo: Boolean
+            var isImage: Boolean
+            var isVideo: Boolean
             val width: Int
             val height: Int
             val durationSec: Int
-            val totalSize: Long
+            var totalSize: Long
 
             if (task.isSplitPart) {
                 val chunkFile = FileHelpers.stageUriChunkToCache(
@@ -360,6 +404,23 @@ class UploadQueueManager(
                 return
             }
 
+            // Optional client-side E2EE encryption before upload (non-split files)
+            if (!task.isSplitPart && credentialStore.e2eeEnabled.value) {
+                val passphrase = credentialStore.getE2eePassphrase()
+                if (!passphrase.isNullOrBlank() && stagedPath != null) {
+                    val srcFile = File(stagedPath)
+                    val encFile = File(srcFile.parentFile, "${srcFile.name}.tvenc")
+                    VaultCrypto.encryptFile(srcFile, encFile, passphrase)
+                    runCatching { srcFile.delete() }
+                    stagedPath = encFile.absolutePath
+                    uploadDisplayName = VaultCrypto.toEncryptedFileName(task.displayName)
+                    totalSize = encFile.length()
+                    isImage = false
+                    isVideo = false
+                    encryptedFlag = true
+                }
+            }
+
             // Catch files whose true size was unknown via OpenableColumns.SIZE until staged
             val maxAllowed = getMaxUploadBytes()
             if (totalSize > maxAllowed) {
@@ -382,14 +443,17 @@ class UploadQueueManager(
 
             updateTask(taskId) {
                 it.copy(
+                    displayName = uploadDisplayName,
                     stagedFilePath = stagedPath,
                     isStaging = false,
                     width = width,
                     height = height,
                     durationSec = durationSec,
-                    totalBytes = totalSize
+                    totalBytes = totalSize,
+                    isEncryptedUpload = encryptedFlag
                 )
             }
+            speedTrackers[taskId] = System.currentTimeMillis() to 0L
 
             val completion = CompletableDeferred<Unit>()
             activeWaiters[taskId] = completion
@@ -397,15 +461,15 @@ class UploadQueueManager(
             val sentMsg = tdLibManager.sendFileMessage(
                 chatId = task.targetChatId,
                 localFilePath = stagedPath,
-                displayName = task.displayName,
+                displayName = uploadDisplayName,
                 isImage = isImage,
                 isVideo = isVideo,
                 width = width,
                 height = height,
                 durationSec = durationSec,
-                asOriginalDocument = task.asOriginalDocument || task.isSplitPart,
+                asOriginalDocument = task.asOriginalDocument || task.isSplitPart || encryptedFlag,
                 captionOverride = task.captionOverride,
-                thumbnailPathOverride = task.thumbnailPathOverride
+                thumbnailPathOverride = if (encryptedFlag) null else task.thumbnailPathOverride
             )
 
             if (cancelledIds.remove(taskId)) {
@@ -458,15 +522,34 @@ class UploadQueueManager(
         val uploaded = file.remote?.uploadedSize ?: 0L
         val isDone = file.remote?.isUploadingCompleted == true
         val expected = if (file.expectedSize > 0) file.expectedSize else file.size
+        val nowMs = System.currentTimeMillis()
 
         var updatedAny = false
         _tasks.update { list ->
             list.map { task ->
                 if (task.telegramFileId == file.id && task.status == UploadStatus.UPLOADING) {
                     updatedAny = true
+                    val newBytes = if (isDone) expected else uploaded.coerceAtLeast(task.bytesUploaded)
+                    val newTotal = expected.coerceAtLeast(task.totalBytes)
+                    val tracker = speedTrackers[task.id]
+                    var speed = task.speedBytesPerSec
+                    if (tracker != null && nowMs - tracker.first >= 500L) {
+                        val deltaBytes = (newBytes - tracker.second).coerceAtLeast(0L)
+                        val deltaMs = (nowMs - tracker.first).coerceAtLeast(1L)
+                        val sample = (deltaBytes * 1000L) / deltaMs
+                        speed = if (speed <= 0L) sample else (speed * 7L + sample * 3L) / 10L
+                        speedTrackers[task.id] = nowMs to newBytes
+                    } else if (tracker == null) {
+                        speedTrackers[task.id] = nowMs to newBytes
+                    }
+                    val eta = if (speed > 0L && newTotal > newBytes) {
+                        (newTotal - newBytes) / speed
+                    } else -1L
                     task.copy(
-                        bytesUploaded = if (isDone) expected else uploaded.coerceAtLeast(task.bytesUploaded),
-                        totalBytes = expected.coerceAtLeast(task.totalBytes)
+                        bytesUploaded = newBytes,
+                        totalBytes = newTotal,
+                        speedBytesPerSec = speed,
+                        etaSeconds = eta
                     )
                 } else task
             }
@@ -478,12 +561,15 @@ class UploadQueueManager(
 
     private fun onMessageSucceeded(oldMessageId: Long, message: TdApi.Message) {
         val matched = _tasks.value.firstOrNull { it.messageId == oldMessageId } ?: return
+        speedTrackers.remove(matched.id)
         updateTask(matched.id) {
             it.copy(
                 messageId = message.id,
                 stagedFilePath = null,
                 isStaging = false,
                 bytesUploaded = it.totalBytes,
+                speedBytesPerSec = 0L,
+                etaSeconds = -1L,
                 status = UploadStatus.COMPLETED
             )
         }

@@ -1,9 +1,11 @@
 package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -31,21 +33,29 @@ import androidx.compose.material.icons.automirrored.rounded.ViewList
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AudioFile
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderZip
+import androidx.compose.material.icons.rounded.ForwardToInbox
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Preview
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.AlertDialog
@@ -122,6 +132,15 @@ fun DriveScreen(
     onDeleteItem: (MediaItemEntity) -> Unit,
     onPreviewMedia: (MediaItemEntity) -> Unit,
     onRequestThumbnail: (MediaItemEntity) -> Unit,
+    trashedCount: Int = 0,
+    onOpenTrash: () -> Unit = {},
+    onToggleFolderLock: (DriveFolderEntity) -> Unit = {},
+    onPreviewDocument: (MediaItemEntity) -> Unit = {},
+    onForwardToSaved: (List<MediaItemEntity>) -> Unit = {},
+    onBatchShare: (List<MediaItemEntity>) -> Unit = {},
+    onBatchMove: (List<MediaItemEntity>) -> Unit = {},
+    onBatchFavorite: (List<MediaItemEntity>) -> Unit = {},
+    onBatchDelete: (List<MediaItemEntity>) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var showCreateFolderDialog by remember { mutableStateOf(false) }
@@ -132,12 +151,58 @@ fun DriveScreen(
     var actionTargetItem by remember { mutableStateOf<MediaItemEntity?>(null) }
     var renameTargetItem by remember { mutableStateOf<MediaItemEntity?>(null) }
     var deleteTargetItem by remember { mutableStateOf<MediaItemEntity?>(null) }
+    var selectedIds by remember(selectedFolder?.chatId) { mutableStateOf<Set<String>>(emptySet()) }
+    val inSelectionMode = selectedFolder != null && selectedIds.isNotEmpty()
 
-    if (selectedFolder != null) {
+    if (inSelectionMode) {
+        BackHandler { selectedIds = emptySet() }
+    } else if (selectedFolder != null) {
         BackHandler(onBack = onCloseFolder)
     }
 
+    val selectedItems = remember(folderItems, selectedIds) {
+        folderItems.filter { it.id in selectedIds }
+    }
+
     Column(modifier = modifier.fillMaxSize()) {
+        if (inSelectionMode) {
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer,
+                tonalElevation = 2.dp,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = { selectedIds = emptySet() }) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Cancel selection")
+                    }
+                    Text("${selectedItems.size} selected", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                    IconButton(onClick = {
+                        selectedIds = if (selectedIds.size == folderItems.size) emptySet()
+                        else folderItems.map { it.id }.toSet()
+                    }) {
+                        Icon(Icons.Rounded.SelectAll, contentDescription = "Select all")
+                    }
+                    IconButton(onClick = { onBatchFavorite(selectedItems); selectedIds = emptySet() }) {
+                        Icon(Icons.Rounded.Favorite, contentDescription = "Toggle favorite")
+                    }
+                    IconButton(onClick = { onForwardToSaved(selectedItems); selectedIds = emptySet() }) {
+                        Icon(Icons.Rounded.ForwardToInbox, contentDescription = "Forward to Saved Messages")
+                    }
+                    IconButton(onClick = { onBatchShare(selectedItems); selectedIds = emptySet() }) {
+                        Icon(Icons.Rounded.Share, contentDescription = "Share selected")
+                    }
+                    IconButton(onClick = { onBatchMove(selectedItems); selectedIds = emptySet() }) {
+                        Icon(Icons.AutoMirrored.Rounded.DriveFileMove, contentDescription = "Move selected")
+                    }
+                    IconButton(onClick = { onBatchDelete(selectedItems); selectedIds = emptySet() }) {
+                        Icon(Icons.Rounded.Delete, contentDescription = "Move selected to Trash", tint = MaterialTheme.colorScheme.error)
+                    }
+                }
+            }
+        } else {
         // Header bar
         Row(
             modifier = Modifier
@@ -172,6 +237,13 @@ fun DriveScreen(
                 )
             }
             if (selectedFolder == null) {
+                IconButton(onClick = onOpenTrash) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteOutline,
+                        contentDescription = "Trash ($trashedCount)",
+                        tint = if (trashedCount > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
                 IconButton(
                     onClick = { showCreateFolderDialog = true },
                     modifier = Modifier.testTag("create_folder_button")
@@ -204,6 +276,7 @@ fun DriveScreen(
                     Icon(imageVector = Icons.Rounded.Refresh, contentDescription = "Sync Drive")
                 }
             }
+        }
         }
 
         // Search input
@@ -325,12 +398,22 @@ fun DriveScreen(
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 rows[rowIdx].forEach { item ->
+                                    val isSelected = item.id in selectedIds
                                     DriveFileGridCard(
                                         item = item,
+                                        isSelected = isSelected,
                                         onRequestThumbnail = onRequestThumbnail,
                                         onClick = {
-                                            if (item.isImage || item.isVideo) onPreviewMedia(item)
-                                            else actionTargetItem = item
+                                            if (inSelectionMode) {
+                                                selectedIds = if (isSelected) selectedIds - item.id else selectedIds + item.id
+                                            } else when {
+                                                item.isImage || item.isVideo -> onPreviewMedia(item)
+                                                detectPreviewKind(item) != PreviewKind.UNSUPPORTED -> onPreviewDocument(item)
+                                                else -> actionTargetItem = item
+                                            }
+                                        },
+                                        onLongClick = {
+                                            selectedIds = if (isSelected) selectedIds - item.id else selectedIds + item.id
                                         },
                                         onMoreClick = { actionTargetItem = item },
                                         modifier = Modifier.weight(1f)
@@ -350,13 +433,23 @@ fun DriveScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     items(folderItems, key = { it.id }) { item ->
+                        val isSelected = item.id in selectedIds
                         DriveFileRow(
                             item = item,
+                            isSelected = isSelected,
                             downloadState = downloadStates[item.telegramFileId],
                             onRequestThumbnail = onRequestThumbnail,
                             onClick = {
-                                if (item.isImage || item.isVideo) onPreviewMedia(item)
-                                else actionTargetItem = item
+                                if (inSelectionMode) {
+                                    selectedIds = if (isSelected) selectedIds - item.id else selectedIds + item.id
+                                } else when {
+                                    item.isImage || item.isVideo -> onPreviewMedia(item)
+                                    detectPreviewKind(item) != PreviewKind.UNSUPPORTED -> onPreviewDocument(item)
+                                    else -> actionTargetItem = item
+                                }
+                            },
+                            onLongClick = {
+                                selectedIds = if (isSelected) selectedIds - item.id else selectedIds + item.id
                             },
                             onMoreClick = { actionTargetItem = item }
                         )
@@ -388,6 +481,16 @@ fun DriveScreen(
                     text = folder.title,
                     style = MaterialTheme.typography.titleMedium,
                     modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp)
+                )
+                ListItem(
+                    headlineContent = { Text(if (folder.isLocked) "Unlock folder" else "Lock folder with PIN") },
+                    leadingContent = {
+                        Icon(if (folder.isLocked) Icons.Rounded.LockOpen else Icons.Rounded.Lock, contentDescription = null)
+                    },
+                    modifier = Modifier.clickable {
+                        folderActionTarget = null
+                        onToggleFolderLock(folder)
+                    }
                 )
                 ListItem(
                     headlineContent = { Text("Rename folder") },
@@ -475,6 +578,24 @@ fun DriveScreen(
                 )
                 Spacer(modifier = Modifier.height(8.dp))
 
+                if (detectPreviewKind(target) != PreviewKind.UNSUPPORTED) {
+                    ListItem(
+                        headlineContent = { Text("Preview in app") },
+                        leadingContent = { Icon(Icons.Rounded.Preview, contentDescription = null) },
+                        modifier = Modifier.clickable {
+                            actionTargetItem = null
+                            onPreviewDocument(target)
+                        }
+                    )
+                }
+                ListItem(
+                    headlineContent = { Text("Forward to Saved Messages") },
+                    leadingContent = { Icon(Icons.Rounded.ForwardToInbox, contentDescription = null) },
+                    modifier = Modifier.clickable {
+                        actionTargetItem = null
+                        onForwardToSaved(listOf(target))
+                    }
+                )
                 ListItem(
                     headlineContent = { Text(stringResource(R.string.download)) },
                     leadingContent = { Icon(Icons.Rounded.Download, contentDescription = null) },
@@ -591,7 +712,7 @@ private fun FolderCardRow(
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.Folder,
+                    imageVector = if (folder.isLocked) Icons.Rounded.Lock else Icons.Rounded.Folder,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(26.dp)
@@ -608,7 +729,8 @@ private fun FolderCardRow(
                 )
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = "${folder.itemCount} item${if (folder.itemCount == 1) "" else "s"} • Private channel",
+                    text = if (folder.isLocked) "Locked • PIN/biometric protected"
+                    else "${folder.itemCount} item${if (folder.itemCount == 1) "" else "s"} • Private channel",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -626,11 +748,14 @@ private fun FolderCardRow(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DriveFileGridCard(
     item: MediaItemEntity,
+    isSelected: Boolean = false,
     onRequestThumbnail: (MediaItemEntity) -> Unit,
     onClick: () -> Unit,
+    onLongClick: () -> Unit = {},
     onMoreClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -646,9 +771,9 @@ private fun DriveFileGridCard(
 
     Surface(
         shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        color = if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
         modifier = modifier
-            .clickable(onClick = onClick)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
             .testTag("drive_grid_file_${item.messageId}")
     ) {
         Column {
@@ -726,12 +851,15 @@ private fun DriveFileGridCard(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DriveFileRow(
     item: MediaItemEntity,
+    isSelected: Boolean = false,
     downloadState: DownloadProgressState?,
     onRequestThumbnail: (MediaItemEntity) -> Unit,
     onClick: () -> Unit,
+    onLongClick: () -> Unit = {},
     onMoreClick: () -> Unit
 ) {
     val icon = fileIconForMime(item.mimeType, item.isImage, item.isVideo)
@@ -747,10 +875,10 @@ private fun DriveFileRow(
 
     Surface(
         shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        color = if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
             .testTag("drive_file_${item.messageId}")
     ) {
         Column(modifier = Modifier.padding(start = 14.dp, end = 4.dp, top = 12.dp, bottom = 12.dp)) {

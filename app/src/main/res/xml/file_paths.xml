@@ -9,4 +9,7 @@
     <cache-path
         name="tdlib_cache"
         path="tdlib_cache/" />
+    <cache-path
+        name="camera_capture"
+        path="camera/" />
 </paths>
