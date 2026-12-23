@@ -12,6 +12,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import com.example.data.local.ThemeMode
 
 private val DarkColorScheme = darkColorScheme(
     primary = TelegramBlueLight,
@@ -81,8 +82,6 @@ val TeleVaultShapes = Shapes(
     large = RoundedCornerShape(24.dp),
     extraLarge = RoundedCornerShape(28.dp)
 )
-
-import com.example.data.local.ThemeMode
 
 @Composable
 fun TeleVaultTheme(
