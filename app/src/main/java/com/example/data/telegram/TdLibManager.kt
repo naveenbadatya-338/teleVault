@@ -900,10 +900,6 @@ class TdLibManager(
             _downloadStates.update { it - fileId }
         }
     }
-                Log.w(TAG, "Download request failed for file $fileId: ${it.message}")
-            }
-        }
-    }
 
     fun requestThumbnailDownload(fileId: Int) {
         if (fileId <= 0) return
