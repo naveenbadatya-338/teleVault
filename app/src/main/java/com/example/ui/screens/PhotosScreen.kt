@@ -1,12 +1,24 @@
 package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -100,8 +112,13 @@ fun PhotosScreen(
     onBatchShare: (List<MediaItemEntity>) -> Unit,
     onBatchMove: (List<MediaItemEntity>) -> Unit,
     onBatchDelete: (List<MediaItemEntity>) -> Unit,
+    gridColumns: Int = 3,
+    onGridColumnsChange: (Int) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val haptic = LocalHapticFeedback.current
+    var currentColumns by remember(gridColumns) { androidx.compose.runtime.mutableIntStateOf(gridColumns.coerceIn(2, 6)) }
+    var pinchZoomAccum by remember { androidx.compose.runtime.mutableFloatStateOf(1f) }
     var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var showBatchDeleteConfirm by remember { mutableStateOf(false) }
     val inSelectionMode = selectedIds.isNotEmpty()
@@ -343,21 +360,60 @@ fun PhotosScreen(
                 }
             }
 
-            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-                val columns = when {
-                    maxWidth >= 840.dp -> 5
-                    maxWidth >= 600.dp -> 4
-                    else -> 3
-                }
+            // Ahead-of-viewport thumbnail prefetching
+            LaunchedEffect(listState.firstVisibleItemIndex, photoGroups) {
+                val upcoming = photoGroups
+                    .drop(listState.firstVisibleItemIndex)
+                    .take(3)
+                    .flatMap { it.items }
+                    .filter { it.localThumbnailPath == null || !File(it.localThumbnailPath).exists() }
+                    .take(18)
+                upcoming.forEach { onRequestThumbnail(it) }
+            }
+
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(currentColumns) {
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false)
+                            pinchZoomAccum = 1f
+                            do {
+                                val event = awaitPointerEvent()
+                                val pressedCount = event.changes.count { it.pressed }
+                                if (pressedCount >= 2) {
+                                    val zoom = event.calculateZoom()
+                                    if (zoom != 1f) {
+                                        pinchZoomAccum *= zoom
+                                        if (pinchZoomAccum > 1.24f && currentColumns > 2) {
+                                            currentColumns -= 1
+                                            onGridColumnsChange(currentColumns)
+                                            pinchZoomAccum = 1f
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        } else if (pinchZoomAccum < 0.80f && currentColumns < 6) {
+                                            currentColumns += 1
+                                            onGridColumnsChange(currentColumns)
+                                            pinchZoomAccum = 1f
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        }
+                                        event.changes.forEach { if (it.pressed) it.consume() }
+                                    }
+                                }
+                            } while (event.changes.any { it.pressed })
+                        }
+                    }
+            ) {
+                val columns = currentColumns.coerceIn(2, 6)
+                val compactMode = columns >= 5
 
                 LazyColumn(
                     state = listState,
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 120.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                    contentPadding = PaddingValues(start = if (compactMode) 4.dp else 12.dp, end = if (compactMode) 4.dp else 12.dp, top = 4.dp, bottom = 120.dp),
+                    verticalArrangement = Arrangement.spacedBy(if (compactMode) 8.dp else 16.dp)
                 ) {
                     items(photoGroups, key = { it.label }) { group ->
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(if (compactMode) 2.dp else 6.dp)) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -365,11 +421,31 @@ fun PhotosScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Text(
-                                    text = group.label,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = MaterialTheme.colorScheme.onBackground
-                                )
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (inSelectionMode) {
+                                        val groupIds = group.items.map { it.id }.toSet()
+                                        val allGroupSelected = groupIds.isNotEmpty() && groupIds.all { it in selectedIds }
+                                        IconButton(
+                                            onClick = {
+                                                selectedIds = if (allGroupSelected) selectedIds - groupIds else selectedIds + groupIds
+                                            },
+                                            modifier = Modifier.size(28.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = if (allGroupSelected) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                                                contentDescription = "Select date group",
+                                                tint = if (allGroupSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                        Spacer(Modifier.width(4.dp))
+                                    }
+                                    Text(
+                                        text = group.label,
+                                        style = if (compactMode) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.onBackground
+                                    )
+                                }
                                 Text(
                                     text = "${group.items.size}",
                                     style = MaterialTheme.typography.labelMedium,
@@ -378,11 +454,12 @@ fun PhotosScreen(
                             }
 
                             val rows = group.items.chunked(columns)
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            val spacing = if (compactMode) 2.dp else 4.dp
+                            Column(verticalArrangement = Arrangement.spacedBy(spacing)) {
                                 rows.forEach { rowItems ->
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        horizontalArrangement = Arrangement.spacedBy(spacing)
                                     ) {
                                         rowItems.forEach { item ->
                                             val isSelected = item.id in selectedIds
@@ -390,6 +467,7 @@ fun PhotosScreen(
                                                 item = item,
                                                 inSelectionMode = inSelectionMode,
                                                 isSelected = isSelected,
+                                                compactMode = compactMode,
                                                 onRequestThumbnail = onRequestThumbnail,
                                                 onClick = {
                                                     if (inSelectionMode) {
@@ -399,6 +477,7 @@ fun PhotosScreen(
                                                     }
                                                 },
                                                 onLongClick = {
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                                     selectedIds = if (isSelected) selectedIds - item.id else selectedIds + item.id
                                                 },
                                                 modifier = Modifier.weight(1f)
@@ -454,6 +533,7 @@ private fun PhotoGridTile(
     item: MediaItemEntity,
     inSelectionMode: Boolean,
     isSelected: Boolean,
+    compactMode: Boolean = false,
     onRequestThumbnail: (MediaItemEntity) -> Unit,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
@@ -468,13 +548,14 @@ private fun PhotoGridTile(
         }
     }
 
+    val corner = if (isSelected) 14.dp else if (compactMode) 3.dp else 10.dp
     Box(
         modifier = modifier
             .aspectRatio(1f)
-            .clip(RoundedCornerShape(if (isSelected) 16.dp else 10.dp))
+            .clip(RoundedCornerShape(corner))
             .then(
                 if (isSelected) {
-                    Modifier.border(3.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(16.dp))
+                    Modifier.border(3.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(corner))
                 } else Modifier
             )
             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
@@ -492,16 +573,30 @@ private fun PhotoGridTile(
                 modifier = Modifier.fillMaxSize()
             )
         } else {
+            val shimmer = rememberInfiniteTransition(label = "shimmer")
+            val alpha by shimmer.animateFloat(
+                initialValue = 0.25f,
+                targetValue = 0.55f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(850, easing = LinearEasing),
+                    repeatMode = RepeatMode.Reverse
+                ),
+                label = "shimmerAlpha"
+            )
             Box(
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = alpha)),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    imageVector = if (item.isVideo) Icons.Rounded.Videocam else Icons.Rounded.Image,
-                    contentDescription = item.displayName,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
-                    modifier = Modifier.size(30.dp)
-                )
+                if (!compactMode) {
+                    Icon(
+                        imageVector = if (item.isVideo) Icons.Rounded.Videocam else Icons.Rounded.Image,
+                        contentDescription = item.displayName,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+                        modifier = Modifier.size(26.dp)
+                    )
+                }
             }
         }
 

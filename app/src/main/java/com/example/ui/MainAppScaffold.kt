@@ -6,8 +6,11 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.provider.Settings
+import androidx.core.net.toUri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.PickVisualMediaRequest
@@ -74,6 +77,8 @@ import com.example.ui.components.UploadPickerBottomSheet
 import com.example.ui.components.UploadQueueBar
 import com.example.ui.screens.AccountScreen
 import com.example.ui.screens.AppLockScreen
+import com.example.ui.screens.DebugLogScreen
+import com.example.ui.screens.DownloadManagerScreen
 import com.example.ui.screens.DriveScreen
 import com.example.ui.screens.FilePreviewScreen
 import com.example.ui.screens.MediaViewerScreen
@@ -153,10 +158,16 @@ fun MainAppScaffold(
     val trashedItems by vaultViewModel.trashedItems.collectAsStateWithLifecycle()
     val trashedCount by vaultViewModel.trashedCount.collectAsStateWithLifecycle()
     val isUploadPaused by vaultViewModel.isUploadPaused.collectAsStateWithLifecycle()
+    val photosGridColumns by vaultViewModel.photosGridColumns.collectAsStateWithLifecycle()
+    val driveGridColumns by vaultViewModel.driveGridColumns.collectAsStateWithLifecycle()
+    val allActiveItems by vaultViewModel.allActiveItems.collectAsStateWithLifecycle()
+    val debugLogs by vaultViewModel.debugLogs.collectAsStateWithLifecycle()
     val updateInfo by vaultViewModel.updateInfo.collectAsStateWithLifecycle()
     val isCheckingUpdate by vaultViewModel.isCheckingUpdate.collectAsStateWithLifecycle()
 
     var showTrashScreen by remember { mutableStateOf(false) }
+    var showDownloadManager by remember { mutableStateOf(false) }
+    var showDebugLog by remember { mutableStateOf(false) }
     var previewDocItem by remember { mutableStateOf<MediaItemEntity?>(null) }
     var previewDocPath by remember { mutableStateOf<String?>(null) }
     var previewDocLoading by remember { mutableStateOf(false) }
@@ -320,6 +331,16 @@ fun MainAppScaffold(
         if (srcUri != null) vaultViewModel.importVaultIndex(context, srcUri)
     }
 
+    val exportLogLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/plain")
+    ) { destUri ->
+        if (destUri != null) vaultViewModel.exportDebugLog(context, destUri)
+    }
+
+    LaunchedEffect(Unit) {
+        vaultViewModel.restorePendingUploads()
+    }
+
     val mediaPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
@@ -476,6 +497,8 @@ fun MainAppScaffold(
                             isPaused = isUploadPaused,
                             onPauseAll = vaultViewModel::pauseUploads,
                             onResumeAll = vaultViewModel::resumeUploads,
+                            onTogglePauseTask = vaultViewModel::togglePauseUpload,
+                            onMoveTaskNext = vaultViewModel::moveUploadNext,
                             onCancel = vaultViewModel::cancelUpload,
                             onRetry = vaultViewModel::retryUpload,
                             onDismiss = vaultViewModel::dismissUpload,
@@ -546,6 +569,8 @@ fun MainAppScaffold(
                                 isPaused = isUploadPaused,
                                 onPauseAll = vaultViewModel::pauseUploads,
                                 onResumeAll = vaultViewModel::resumeUploads,
+                                onTogglePauseTask = vaultViewModel::togglePauseUpload,
+                                onMoveTaskNext = vaultViewModel::moveUploadNext,
                                 onCancel = vaultViewModel::cancelUpload,
                                 onRetry = vaultViewModel::retryUpload,
                                 onDismiss = vaultViewModel::dismissUpload,
@@ -572,7 +597,9 @@ fun MainAppScaffold(
                                 onBatchFavorite = vaultViewModel::setFavoritesBatch,
                                 onBatchShare = handleBatchShare,
                                 onBatchMove = { items -> itemsPendingMove = items },
-                                onBatchDelete = vaultViewModel::deleteItemsBatch
+                                onBatchDelete = vaultViewModel::deleteItemsBatch,
+                                gridColumns = photosGridColumns,
+                                onGridColumnsChange = vaultViewModel::setPhotosGridColumns
                             )
                             TeleVaultTab.DRIVE -> DriveScreen(
                                 folders = driveFolders,
@@ -622,7 +649,9 @@ fun MainAppScaffold(
                                 onBatchShare = handleBatchShare,
                                 onBatchMove = { items -> itemsPendingMove = items },
                                 onBatchFavorite = { items -> vaultViewModel.setFavoritesBatch(items, true) },
-                                onBatchDelete = vaultViewModel::deleteItemsBatch
+                                onBatchDelete = vaultViewModel::deleteItemsBatch,
+                                gridColumns = driveGridColumns,
+                                onGridColumnsChange = vaultViewModel::setDriveGridColumns
                             )
                             TeleVaultTab.ACCOUNT -> AccountScreen(
                                 user = currentUser,
@@ -683,7 +712,31 @@ fun MainAppScaffold(
                                 onExportIndex = { exportIndexLauncher.launch("televault_index.json") },
                                 onImportIndex = { importIndexLauncher.launch(arrayOf("application/json", "*/*")) },
                                 isCheckingUpdate = isCheckingUpdate,
-                                onCheckUpdates = { vaultViewModel.checkForUpdates(BuildConfig.VERSION_NAME) }
+                                onCheckUpdates = { vaultViewModel.checkForUpdates(BuildConfig.VERSION_NAME) },
+                                notificationsGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+                                } else true,
+                                isIgnoringBatteryOpt = (context.getSystemService(PowerManager::class.java))
+                                    ?.isIgnoringBatteryOptimizations(context.packageName) == true,
+                                onRequestNotifications = {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    }
+                                },
+                                onRequestBatteryUnrestricted = {
+                                    runCatching {
+                                        val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                                            data = "package:${context.packageName}".toUri()
+                                        }
+                                        context.startActivity(intent)
+                                    }.onFailure {
+                                        runCatching {
+                                            context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                                        }
+                                    }
+                                },
+                                onOpenDownloads = { showDownloadManager = true },
+                                onOpenDebugLog = { showDebugLog = true }
                             )
                         }
                     }
@@ -738,6 +791,37 @@ fun MainAppScaffold(
                 onDeleteForever = { vaultViewModel.permanentlyDeleteItems(listOf(it)) },
                 onEmptyTrash = vaultViewModel::emptyTrash,
                 onClose = { showTrashScreen = false }
+            )
+        }
+
+        // Download Manager overlay
+        if (showDownloadManager) {
+            DownloadManagerScreen(
+                allItems = allActiveItems,
+                downloadStates = downloadStates,
+                onCancelDownload = vaultViewModel::cancelDownload,
+                onOpenItem = { item ->
+                    showDownloadManager = false
+                    if (item.isImage || item.isVideo) {
+                        viewerList = listOf(item)
+                        viewerItem = item
+                    } else {
+                        handleOpenDocumentPreview(item)
+                    }
+                },
+                onShareItem = handleShare,
+                onRemoveCachedFile = vaultViewModel::removeCachedFile,
+                onClose = { showDownloadManager = false }
+            )
+        }
+
+        // Diagnostic Log overlay
+        if (showDebugLog) {
+            DebugLogScreen(
+                entries = debugLogs,
+                onExport = { exportLogLauncher.launch("televault_log.txt") },
+                onClear = vaultViewModel::clearDebugLog,
+                onClose = { showDebugLog = false }
             )
         }
 

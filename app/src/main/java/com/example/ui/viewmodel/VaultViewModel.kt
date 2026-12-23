@@ -27,6 +27,7 @@ import com.example.util.Formatters
 import com.example.util.UpdateChecker
 import com.example.util.VaultCrypto
 import com.example.util.VaultIndexBackup
+import com.example.util.VaultLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -55,7 +56,11 @@ enum class PhotoFilter(val label: String) {
     ALL("All"),
     PHOTOS("Photos"),
     VIDEOS("Videos"),
-    FAVORITES("Favorites")
+    FAVORITES("Favorites"),
+    SCREENSHOTS("Screenshots"),
+    LARGE_VIDEOS("Large Videos"),
+    RECENT("Recent"),
+    ENCRYPTED("Encrypted")
 }
 
 enum class DriveSortBy(val label: String) {
@@ -117,6 +122,11 @@ class VaultViewModel(
     val autoBackupWifiOnly: StateFlow<Boolean> = credentialStore.autoBackupWifiOnly
     val autoBackupChargingOnly: StateFlow<Boolean> = credentialStore.autoBackupChargingOnly
     val isUploadPaused: StateFlow<Boolean> = uploadQueueManager.isPaused
+    val photosGridColumns: StateFlow<Int> = credentialStore.photosGridColumns
+    val driveGridColumns: StateFlow<Int> = credentialStore.driveGridColumns
+    val allActiveItems: StateFlow<List<MediaItemEntity>> = database.mediaItemDao().observeAllActiveItems()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val debugLogs: StateFlow<List<String>> = VaultLogger.entries
 
     private val _updateInfo = MutableStateFlow<UpdateInfo?>(null)
     val updateInfo: StateFlow<UpdateInfo?> = _updateInfo.asStateFlow()
@@ -199,11 +209,19 @@ class VaultViewModel(
         _photoSearchQuery,
         _photoFilter
     ) { items, query, filter ->
+        val sevenDaysAgo = (System.currentTimeMillis() / 1000L) - (7L * 24L * 3600L)
         val byFilter = when (filter) {
             PhotoFilter.ALL -> items
             PhotoFilter.PHOTOS -> items.filter { it.isImage && !it.isVideo }
             PhotoFilter.VIDEOS -> items.filter { it.isVideo }
             PhotoFilter.FAVORITES -> items.filter { it.isFavorite }
+            PhotoFilter.SCREENSHOTS -> items.filter {
+                it.displayName.contains("screenshot", ignoreCase = true) ||
+                    it.displayName.contains("screen_", ignoreCase = true)
+            }
+            PhotoFilter.LARGE_VIDEOS -> items.filter { it.isVideo && it.fileSizeBytes >= 50L * 1024L * 1024L }
+            PhotoFilter.RECENT -> items.filter { it.dateAddedEpochSec >= sevenDaysAgo }
+            PhotoFilter.ENCRYPTED -> items.filter { it.isEncrypted || VaultCrypto.isEncryptedFileName(it.displayName) }
         }
         val filtered = if (query.isBlank()) byFilter else {
             byFilter.filter {
@@ -352,6 +370,7 @@ class VaultViewModel(
 
     fun refreshAll() {
         viewModelScope.launch {
+            uploadQueueManager.restorePendingIfNeeded()
             tdLibManager.syncVaultAndFolders()
             purgeExpiredTrash()
             enforceCacheLimit()
@@ -587,6 +606,32 @@ class VaultViewModel(
     fun clearCompletedUploads() = uploadQueueManager.clearCompleted()
     fun pauseUploads() = uploadQueueManager.pauseAll()
     fun resumeUploads() = uploadQueueManager.resumeAll()
+    fun togglePauseUpload(taskId: String) = uploadQueueManager.togglePauseTask(taskId)
+    fun moveUploadNext(taskId: String) = uploadQueueManager.moveTaskNext(taskId)
+    fun restorePendingUploads() = uploadQueueManager.restorePendingIfNeeded()
+    fun setPhotosGridColumns(cols: Int) = credentialStore.setPhotosGridColumns(cols)
+    fun setDriveGridColumns(cols: Int) = credentialStore.setDriveGridColumns(cols)
+    fun cancelDownload(fileId: Int) = tdLibManager.cancelFileDownload(fileId)
+    fun removeCachedFile(item: MediaItemEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val path = item.localFilePath ?: return@launch
+            runCatching { File(path).delete() }
+            database.mediaItemDao().upsert(item.copy(localFilePath = null))
+            refreshCacheSize()
+            _messages.tryEmit("Removed local copy of \"${item.displayName}\"")
+        }
+    }
+    fun exportDebugLog(context: Context, destUri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            VaultLogger.exportToUri(context, destUri)
+                .onSuccess { count -> _messages.tryEmit("Exported $count log entries") }
+                .onFailure { _messages.tryEmit("Log export failed: ${it.message}") }
+        }
+    }
+    fun clearDebugLog() {
+        VaultLogger.clear()
+        _messages.tryEmit("Diagnostic log cleared")
+    }
 
     fun renameItem(item: MediaItemEntity, newName: String) {
         viewModelScope.launch {

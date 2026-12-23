@@ -3,6 +3,7 @@ package com.example.data.telegram
 import android.content.Context
 import android.net.Uri
 import android.util.Log
+import com.example.data.local.PendingUploadEntity
 import com.example.data.local.SecureCredentialStore
 import com.example.data.local.TeleVaultDatabase
 import com.example.data.model.SplitPartMeta
@@ -12,6 +13,7 @@ import com.example.util.FileHelpers
 import com.example.util.Formatters
 import com.example.util.NetworkUtils
 import com.example.util.VaultCrypto
+import com.example.util.VaultLogger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -62,8 +64,13 @@ class UploadQueueManager(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val queueChannel = Channel<String>(Channel.UNLIMITED)
     private val cancelledIds = ConcurrentHashMap.newKeySet<String>()
+    private val pausedTaskIds = ConcurrentHashMap.newKeySet<String>()
+    private val retryCounts = ConcurrentHashMap<String, Int>()
     private val activeWaiters = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
     private val speedTrackers = ConcurrentHashMap<String, Pair<Long, Long>>() // taskId -> (lastTimeMs, lastBytes)
+    private var completedInSession = 0
+    private var failedInSession = 0
+    private var restoredOnce = false
 
     private val _isPaused = MutableStateFlow(false)
     val isPaused: StateFlow<Boolean> = _isPaused.asStateFlow()
@@ -170,8 +177,10 @@ class UploadQueueManager(
             }
 
             if (newTasks.isNotEmpty()) {
+                persistTasks(newTasks)
                 _tasks.update { it + newTasks }
-                syncForegroundService()
+                VaultLogger.log(TAG, "Enqueued ${newTasks.size} file(s) for $targetFolderName")
+                syncForegroundService(force = true)
                 newTasks.forEach { queueChannel.trySend(it.id) }
             }
         }
@@ -252,14 +261,18 @@ class UploadQueueManager(
                     thumbnailPathOverride = if (idx == 0) preview.thumbnail?.path else null
                 )
             }
+            persistTasks(newTasks)
             _tasks.update { it + newTasks }
-            syncForegroundService()
+            VaultLogger.log(TAG, "Enqueued split file ${info.displayName} ($partCount parts)")
+            syncForegroundService(force = true)
             newTasks.forEach { queueChannel.trySend(it.id) }
         }
     }
 
     fun cancelTask(taskId: String) {
         cancelledIds.add(taskId)
+        pausedTaskIds.remove(taskId)
+        retryCounts.remove(taskId)
         val task = _tasks.value.firstOrNull { it.id == taskId }
         if (task != null) {
             deleteTempFile(task.stagedFilePath)
@@ -269,9 +282,125 @@ class UploadQueueManager(
                 }
             }
         }
+        scope.launch { runCatching { database.pendingUploadDao().deleteById(taskId) } }
         activeWaiters.remove(taskId)?.complete(Unit)
         _tasks.update { list -> list.filterNot { it.id == taskId } }
-        syncForegroundService()
+        syncForegroundService(force = true)
+    }
+
+    fun cancelAll() {
+        val allIds = _tasks.value.map { it.id }
+        allIds.forEach { cancelledIds.add(it) }
+        _tasks.value.forEach { deleteTempFile(it.stagedFilePath) }
+        pausedTaskIds.clear()
+        retryCounts.clear()
+        activeWaiters.values.forEach { it.complete(Unit) }
+        activeWaiters.clear()
+        _tasks.value = emptyList()
+        scope.launch { runCatching { database.pendingUploadDao().clearAll() } }
+        syncForegroundService(force = true)
+    }
+
+    fun togglePauseTask(taskId: String) {
+        if (pausedTaskIds.contains(taskId)) {
+            pausedTaskIds.remove(taskId)
+            updateTask(taskId) { it.copy(isPaused = false) }
+        } else {
+            pausedTaskIds.add(taskId)
+            updateTask(taskId) { it.copy(isPaused = true) }
+        }
+        syncForegroundService(force = true)
+    }
+
+    fun moveTaskNext(taskId: String) {
+        _tasks.update { list ->
+            val targetIdx = list.indexOfFirst { it.id == taskId && it.status == UploadStatus.QUEUED }
+            if (targetIdx <= 0) return@update list
+            val firstQueuedIdx = list.indexOfFirst { it.status == UploadStatus.QUEUED }
+            if (firstQueuedIdx < 0 || targetIdx <= firstQueuedIdx) return@update list
+            val mutable = list.toMutableList()
+            val item = mutable.removeAt(targetIdx)
+            mutable.add(firstQueuedIdx, item)
+            mutable
+        }
+        scope.launch {
+            runCatching { database.pendingUploadDao().updateOrder(taskId, 0L) }
+        }
+    }
+
+    fun restorePendingIfNeeded() {
+        if (restoredOnce) return
+        restoredOnce = true
+        scope.launch {
+            val saved = runCatching { database.pendingUploadDao().getAllOrdered() }.getOrDefault(emptyList())
+            if (saved.isEmpty()) return@launch
+            val existingIds = _tasks.value.map { it.id }.toSet()
+            val restored = saved.filterNot { it.id in existingIds }.map { entity ->
+                UploadTask(
+                    id = entity.id,
+                    sourceUri = Uri.parse(entity.sourceUriString),
+                    displayName = entity.displayName,
+                    mimeType = entity.mimeType,
+                    targetChatId = entity.targetChatId,
+                    targetFolderName = entity.targetFolderName,
+                    asOriginalDocument = entity.asOriginalDocument,
+                    width = entity.width,
+                    height = entity.height,
+                    durationSec = entity.durationSec,
+                    totalBytes = entity.totalBytes,
+                    status = UploadStatus.QUEUED,
+                    partOffset = entity.partOffset,
+                    partLength = entity.partLength,
+                    partIndex = entity.partIndex,
+                    partCount = entity.partCount,
+                    splitGroupId = entity.splitGroupId,
+                    splitOriginalName = entity.splitOriginalName,
+                    splitOriginalMime = entity.splitOriginalMime,
+                    splitTotalBytes = entity.splitTotalBytes,
+                    captionOverride = entity.captionOverride,
+                    thumbnailPathOverride = entity.thumbnailPathOverride
+                )
+            }
+            if (restored.isNotEmpty()) {
+                VaultLogger.log(TAG, "Restored ${restored.size} pending upload(s) from database")
+                _tasks.update { it + restored }
+                syncForegroundService(force = true)
+                restored.forEach { queueChannel.trySend(it.id) }
+            }
+        }
+    }
+
+    private fun persistTasks(tasks: List<UploadTask>) {
+        scope.launch {
+            val baseOrder = System.currentTimeMillis()
+            val entities = tasks.mapIndexed { idx, task ->
+                PendingUploadEntity(
+                    id = task.id,
+                    sourceUriString = task.sourceUri.toString(),
+                    displayName = task.displayName,
+                    mimeType = task.mimeType,
+                    targetChatId = task.targetChatId,
+                    targetFolderName = task.targetFolderName,
+                    asOriginalDocument = task.asOriginalDocument,
+                    totalBytes = task.totalBytes,
+                    partOffset = task.partOffset,
+                    partLength = task.partLength,
+                    partIndex = task.partIndex,
+                    partCount = task.partCount,
+                    splitGroupId = task.splitGroupId,
+                    splitOriginalName = task.splitOriginalName,
+                    splitOriginalMime = task.splitOriginalMime,
+                    splitTotalBytes = task.splitTotalBytes,
+                    captionOverride = task.captionOverride,
+                    thumbnailPathOverride = task.thumbnailPathOverride,
+                    width = task.width,
+                    height = task.height,
+                    durationSec = task.durationSec,
+                    queueOrder = baseOrder + idx
+                )
+            }
+            runCatching { database.pendingUploadDao().upsertAll(entities) }
+        }
     }
 
     fun retryTask(taskId: String) {
@@ -309,15 +438,18 @@ class UploadQueueManager(
         _tasks.update { list ->
             list.map { if (it.status == UploadStatus.QUEUED) it.copy(isPaused = true) else it }
         }
+        syncForegroundService(force = true)
     }
 
     fun resumeAll() {
         _isPaused.value = false
+        pausedTaskIds.clear()
         _tasks.update { list ->
             list.map {
                 if (it.status == UploadStatus.QUEUED) it.copy(isPaused = false, waitingForWifi = false) else it
             }
         }
+        syncForegroundService(force = true)
     }
 
     private suspend fun processTask(taskId: String) {
@@ -325,12 +457,13 @@ class UploadQueueManager(
         val initialTask = _tasks.value.firstOrNull { it.id == taskId } ?: return
         if (initialTask.status != UploadStatus.QUEUED) return
 
-        // Wait while paused or on cellular when Wi-Fi-only uploads are enabled
+        // Wait while paused (global or per-file) or on cellular when Wi-Fi-only uploads are enabled
         while (!cancelledIds.contains(taskId)) {
-            val paused = _isPaused.value
+            val paused = _isPaused.value || pausedTaskIds.contains(taskId)
             val needsWifi = credentialStore.wifiOnlyUploads.value && !NetworkUtils.isOnUnmeteredWifi(context)
             if (!paused && !needsWifi) break
             updateTask(taskId) { it.copy(isPaused = paused, waitingForWifi = needsWifi) }
+            syncForegroundService(force = false)
             delay(2000L)
         }
         if (cancelledIds.contains(taskId)) return
@@ -562,6 +695,10 @@ class UploadQueueManager(
     private fun onMessageSucceeded(oldMessageId: Long, message: TdApi.Message) {
         val matched = _tasks.value.firstOrNull { it.messageId == oldMessageId } ?: return
         speedTrackers.remove(matched.id)
+        retryCounts.remove(matched.id)
+        completedInSession++
+        scope.launch { runCatching { database.pendingUploadDao().deleteById(matched.id) } }
+        VaultLogger.log(TAG, "Uploaded ${matched.displayName}")
         updateTask(matched.id) {
             it.copy(
                 messageId = message.id,
@@ -575,12 +712,44 @@ class UploadQueueManager(
         }
         cleanupAndAutoClear(matched.id, matched.stagedFilePath)
         activeWaiters.remove(matched.id)?.complete(Unit)
-        syncForegroundService()
+        syncForegroundService(force = true)
     }
 
     private fun onMessageFailed(oldMessageId: Long, errorMsg: String) {
         val matched = _tasks.value.firstOrNull { it.messageId == oldMessageId } ?: return
         deleteTempFile(matched.stagedFilePath)
+        val isTransient = errorMsg.contains("NETWORK", ignoreCase = true) ||
+            errorMsg.contains("TIMEOUT", ignoreCase = true) ||
+            errorMsg.contains("CONNECTION", ignoreCase = true) ||
+            errorMsg.contains("FLOOD_WAIT", ignoreCase = true) ||
+            errorMsg.contains("500", ignoreCase = true)
+        val attempts = retryCounts.getOrDefault(matched.id, 0)
+        if (isTransient && attempts < 3 && !cancelledIds.contains(matched.id)) {
+            retryCounts[matched.id] = attempts + 1
+            val backoffMs = (attempts + 1) * 4000L
+            VaultLogger.log(TAG, "Transient failure for ${matched.displayName} ($errorMsg), retrying #${attempts + 1} in ${backoffMs / 1000}s")
+            updateTask(matched.id) {
+                it.copy(
+                    stagedFilePath = null,
+                    isStaging = false,
+                    status = UploadStatus.QUEUED,
+                    bytesUploaded = 0L,
+                    messageId = 0L,
+                    telegramFileId = 0,
+                    errorMessage = "Retrying after network issue…"
+                )
+            }
+            activeWaiters.remove(matched.id)?.complete(Unit)
+            scope.launch {
+                delay(backoffMs)
+                if (!cancelledIds.contains(matched.id)) queueChannel.trySend(matched.id)
+            }
+            syncForegroundService(force = true)
+            return
+        }
+
+        failedInSession++
+        VaultLogger.log(TAG, "Upload failed for ${matched.displayName}: $errorMsg")
         val friendly = friendlyUploadError(errorMsg)
         updateTask(matched.id) {
             it.copy(
@@ -592,7 +761,7 @@ class UploadQueueManager(
         }
         _errors.tryEmit("${matched.displayName}: $friendly")
         activeWaiters.remove(matched.id)?.complete(Unit)
-        syncForegroundService()
+        syncForegroundService(force = true)
     }
 
     private fun friendlyUploadError(raw: String?): String {
@@ -633,20 +802,51 @@ class UploadQueueManager(
         }
     }
 
-    private fun syncForegroundService() {
+    private fun syncForegroundService(force: Boolean = false) {
         val activeTasks = _tasks.value.filter {
             it.status == UploadStatus.QUEUED || it.status == UploadStatus.UPLOADING
         }
         if (activeTasks.isEmpty()) {
             UploadForegroundService.stop(context)
+            if (completedInSession > 0 || failedInSession > 0) {
+                val summaryTitle = when {
+                    failedInSession > 0 && completedInSession > 0 -> "$completedInSession uploaded, $failedInSession failed"
+                    failedInSession > 0 -> "$failedInSession upload(s) failed"
+                    completedInSession == 1 -> "Upload complete"
+                    else -> "$completedInSession uploads complete"
+                }
+                val summaryText = if (failedInSession > 0) {
+                    "Tap to open TeleVault and retry failed items."
+                } else {
+                    "Saved safely to your private Telegram vault."
+                }
+                UploadForegroundService.showSummaryNotification(
+                    context = context,
+                    title = summaryTitle,
+                    text = summaryText,
+                    isError = failedInSession > 0
+                )
+                completedInSession = 0
+                failedInSession = 0
+            }
         } else {
             val current = activeTasks.firstOrNull { it.status == UploadStatus.UPLOADING } ?: activeTasks.first()
             val avgProgress = ((activeTasks.sumOf { it.progress.toDouble() } / activeTasks.size) * 100.0).toInt()
             UploadForegroundService.updateProgress(
                 context = context,
-                activeCount = activeTasks.size,
-                fileName = if (current.isStaging) "Preparing ${current.displayName}" else current.displayName,
-                progressPct = avgProgress
+                state = UploadForegroundService.UploadNotifState(
+                    activeCount = activeTasks.size,
+                    fileName = current.displayName,
+                    progressPct = avgProgress,
+                    bytesUploaded = current.bytesUploaded,
+                    totalBytes = current.totalBytes,
+                    speedBytesPerSec = current.speedBytesPerSec,
+                    etaSeconds = current.etaSeconds,
+                    isPaused = _isPaused.value || current.isPaused,
+                    waitingForWifi = current.waitingForWifi,
+                    isStaging = current.isStaging
+                ),
+                force = force
             )
         }
     }

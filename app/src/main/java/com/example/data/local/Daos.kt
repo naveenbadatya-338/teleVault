@@ -140,3 +140,24 @@ interface MediaItemDao {
     @Query("DELETE FROM media_items")
     suspend fun clearAll()
 }
+
+@Dao
+interface PendingUploadDao {
+    @Query("SELECT * FROM pending_uploads ORDER BY queueOrder ASC, createdAt ASC")
+    suspend fun getAllOrdered(): List<PendingUploadEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: PendingUploadEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(entities: List<PendingUploadEntity>)
+
+    @Query("UPDATE pending_uploads SET queueOrder = :order WHERE id = :id")
+    suspend fun updateOrder(id: String, order: Long)
+
+    @Query("DELETE FROM pending_uploads WHERE id = :id")
+    suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM pending_uploads")
+    suspend fun clearAll()
+}

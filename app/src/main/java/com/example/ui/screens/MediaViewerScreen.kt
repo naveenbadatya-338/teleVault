@@ -1,6 +1,13 @@
 package com.example.ui.screens
 
+import android.app.Activity
+import android.app.PictureInPictureParams
+import android.content.Context
+import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
+import android.util.Rational
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
@@ -35,6 +42,7 @@ import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.ForwardToInbox
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Speed
@@ -214,6 +222,18 @@ fun MediaViewerScreen(
                     )
                 }
                 if (currentItem.isVideo) {
+                    val pipContext = LocalContext.current
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        IconButton(onClick = {
+                            val activity = pipContext as? Activity ?: return@IconButton
+                            val params = PictureInPictureParams.Builder()
+                                .setAspectRatio(Rational(16, 9))
+                                .build()
+                            runCatching { activity.enterPictureInPictureMode(params) }
+                        }) {
+                            Icon(Icons.Rounded.PictureInPictureAlt, contentDescription = "Picture-in-Picture", tint = Color.White)
+                        }
+                    }
                     Box {
                         IconButton(onClick = { showSpeedMenu = true }) {
                             Icon(Icons.Rounded.Speed, contentDescription = "Playback speed", tint = Color.White)
@@ -546,6 +566,18 @@ private fun VideoViewerPage(
     val isStreamingSplit = splitParts.size > 1
 
     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        val activePlayerRef = remember { mutableStateOf<ExoPlayer?>(null) }
+        val gestureFeedback = remember { mutableStateOf<String?>(null) }
+        val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }
+        val activity = context as? Activity
+
+        LaunchedEffect(gestureFeedback.value) {
+            if (gestureFeedback.value != null) {
+                delay(900L)
+                gestureFeedback.value = null
+            }
+        }
+
         if (isStreamingSplit) {
             val partFileIds = remember(mediaId, splitParts) { splitParts.map { it.telegramFileId } }
             val exoPlayer = remember(mediaId, partFileIds) {
@@ -564,6 +596,7 @@ private fun VideoViewerPage(
                     playWhenReady = isActive
                 }
             }
+            activePlayerRef.value = exoPlayer
             LaunchedEffect(isActive) {
                 exoPlayer.playWhenReady = isActive
             }
@@ -606,6 +639,7 @@ private fun VideoViewerPage(
                     playWhenReady = isActive
                 }
             }
+            activePlayerRef.value = exoPlayer
             LaunchedEffect(isActive) {
                 exoPlayer.playWhenReady = isActive
             }
@@ -650,6 +684,77 @@ private fun VideoViewerPage(
                         style = MaterialTheme.typography.bodyMedium
                     )
                 }
+            }
+        }
+
+        // Gesture overlay: double-tap left/right for ±10s seek, vertical swipe on left=brightness / right=volume
+        if (activePlayerRef.value != null) {
+            Row(modifier = Modifier.fillMaxSize().padding(vertical = 96.dp)) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxSize()
+                        .pointerInput(Unit) {
+                            detectTapGestures(onDoubleTap = {
+                                val p = activePlayerRef.value ?: return@detectTapGestures
+                                p.seekTo((p.currentPosition - 10_000L).coerceAtLeast(0L))
+                                gestureFeedback.value = "⏪ -10s"
+                            })
+                        }
+                        .pointerInput(Unit) {
+                            detectVerticalDragGestures { _, dragAmount ->
+                                val w = activity?.window ?: return@detectVerticalDragGestures
+                                val attrs = w.attributes
+                                val cur = if (attrs.screenBrightness < 0f) 0.5f else attrs.screenBrightness
+                                val next = (cur - dragAmount / 600f).coerceIn(0.05f, 1f)
+                                attrs.screenBrightness = next
+                                w.attributes = attrs
+                                gestureFeedback.value = "Brightness ${(next * 100).toInt()}%"
+                            }
+                        }
+                )
+                Box(modifier = Modifier.weight(1f).fillMaxSize())
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxSize()
+                        .pointerInput(Unit) {
+                            detectTapGestures(onDoubleTap = {
+                                val p = activePlayerRef.value ?: return@detectTapGestures
+                                val dur = p.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
+                                p.seekTo((p.currentPosition + 10_000L).coerceAtMost(dur))
+                                gestureFeedback.value = "⏩ +10s"
+                            })
+                        }
+                        .pointerInput(Unit) {
+                            detectVerticalDragGestures { _, dragAmount ->
+                                val am = audioManager ?: return@detectVerticalDragGestures
+                                val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                                val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                                val delta = if (dragAmount < -18f) 1 else if (dragAmount > 18f) -1 else 0
+                                if (delta != 0) {
+                                    val next = (cur + delta).coerceIn(0, maxVol)
+                                    am.setStreamVolume(AudioManager.STREAM_MUSIC, next, 0)
+                                    gestureFeedback.value = "Volume ${(next * 100) / maxVol}%"
+                                }
+                            }
+                        }
+                )
+            }
+        }
+
+        gestureFeedback.value?.let { badge ->
+            Surface(
+                color = Color.Black.copy(alpha = 0.72f),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.align(Alignment.Center)
+            ) {
+                Text(
+                    text = badge,
+                    color = Color.White,
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
+                )
             }
         }
     }

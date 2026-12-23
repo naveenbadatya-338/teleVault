@@ -33,6 +33,7 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.VerticalAlignTop
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
@@ -75,6 +76,8 @@ fun UploadQueueBar(
     isPaused: Boolean = false,
     onPauseAll: () -> Unit = {},
     onResumeAll: () -> Unit = {},
+    onTogglePauseTask: (String) -> Unit = {},
+    onMoveTaskNext: (String) -> Unit = {},
     onCancel: (String) -> Unit,
     onRetry: (String) -> Unit,
     onDismiss: (String) -> Unit,
@@ -249,6 +252,22 @@ fun UploadQueueBar(
                                         Icon(
                                             imageVector = Icons.Rounded.Refresh,
                                             contentDescription = stringResource(R.string.retry),
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                                if (task.status == UploadStatus.QUEUED) {
+                                    IconButton(onClick = { onMoveTaskNext(task.id) }) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.VerticalAlignTop,
+                                            contentDescription = "Upload next",
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                    IconButton(onClick = { onTogglePauseTask(task.id) }) {
+                                        Icon(
+                                            imageVector = if (task.isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                                            contentDescription = if (task.isPaused) "Resume file" else "Pause file",
                                             modifier = Modifier.size(18.dp)
                                         )
                                     }

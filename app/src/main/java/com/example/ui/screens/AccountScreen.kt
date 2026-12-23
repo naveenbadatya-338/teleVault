@@ -73,6 +73,7 @@ import com.example.data.model.VaultBackupStats
 import com.example.ui.components.AppUpdateCard
 import com.example.ui.components.AppearanceSettingsCard
 import com.example.ui.components.CameraRollBackupCard
+import com.example.ui.components.ReliabilityAndToolsCard
 import com.example.ui.components.SecurityExtrasCard
 import com.example.ui.components.StorageAndToolsCard
 import com.example.ui.components.TransferAndCacheCard
@@ -133,6 +134,12 @@ fun AccountScreen(
     onImportIndex: () -> Unit = {},
     isCheckingUpdate: Boolean = false,
     onCheckUpdates: () -> Unit = {},
+    notificationsGranted: Boolean = true,
+    isIgnoringBatteryOpt: Boolean = false,
+    onRequestNotifications: () -> Unit = {},
+    onRequestBatteryUnrestricted: () -> Unit = {},
+    onOpenDownloads: () -> Unit = {},
+    onOpenDebugLog: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -496,6 +503,18 @@ fun AccountScreen(
                 onCleanDuplicates = onCleanDuplicates,
                 onExportIndex = onExportIndex,
                 onImportIndex = onImportIndex
+            )
+        }
+
+        // Background Reliability, Download Manager & Debug Log
+        item {
+            ReliabilityAndToolsCard(
+                notificationsGranted = notificationsGranted,
+                isIgnoringBatteryOpt = isIgnoringBatteryOpt,
+                onRequestNotifications = onRequestNotifications,
+                onRequestBatteryUnrestricted = onRequestBatteryUnrestricted,
+                onOpenDownloads = onOpenDownloads,
+                onOpenDebugLog = onOpenDebugLog
             )
         }
 

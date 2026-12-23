@@ -106,6 +106,16 @@ class SecureCredentialStore(context: Context) {
     )
     val hasE2eePassphrase: StateFlow<Boolean> = _hasE2eePassphrase.asStateFlow()
 
+    private val _photosGridColumns = MutableStateFlow(
+        prefs.getInt(KEY_PHOTOS_GRID_COLUMNS, 3).coerceIn(2, 6)
+    )
+    val photosGridColumns: StateFlow<Int> = _photosGridColumns.asStateFlow()
+
+    private val _driveGridColumns = MutableStateFlow(
+        prefs.getInt(KEY_DRIVE_GRID_COLUMNS, 2).coerceIn(2, 4)
+    )
+    val driveGridColumns: StateFlow<Int> = _driveGridColumns.asStateFlow()
+
     fun saveApiCredentials(apiId: Int, apiHash: String) {
         val encryptedId = encrypt(apiId.toString())
         val encryptedHash = encrypt(apiHash.trim())
@@ -267,6 +277,18 @@ class SecureCredentialStore(context: Context) {
         _e2eeEnabled.value = false
     }
 
+    fun setPhotosGridColumns(columns: Int) {
+        val clamped = columns.coerceIn(2, 6)
+        prefs.edit().putInt(KEY_PHOTOS_GRID_COLUMNS, clamped).apply()
+        _photosGridColumns.value = clamped
+    }
+
+    fun setDriveGridColumns(columns: Int) {
+        val clamped = columns.coerceIn(2, 4)
+        prefs.edit().putInt(KEY_DRIVE_GRID_COLUMNS, clamped).apply()
+        _driveGridColumns.value = clamped
+    }
+
     private fun hashPin(pin: String, salt: ByteArray): String {
         val md = java.security.MessageDigest.getInstance("SHA-256")
         md.update(salt)
@@ -294,6 +316,8 @@ class SecureCredentialStore(context: Context) {
         _autoBackupChargingOnly.value = false
         _e2eeEnabled.value = false
         _hasE2eePassphrase.value = false
+        _photosGridColumns.value = 3
+        _driveGridColumns.value = 2
         runCatching {
             val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
             if (keyStore.containsAlias(KEY_ALIAS)) {
@@ -375,6 +399,8 @@ class SecureCredentialStore(context: Context) {
         private const val KEY_AUTO_BACKUP_CHARGING_ONLY = "auto_backup_charging_only"
         private const val KEY_E2EE_ENABLED = "e2ee_enabled"
         private const val KEY_E2EE_PASSPHRASE = "enc_e2ee_passphrase"
+        private const val KEY_PHOTOS_GRID_COLUMNS = "photos_grid_columns"
+        private const val KEY_DRIVE_GRID_COLUMNS = "drive_grid_columns"
     }
 }
 

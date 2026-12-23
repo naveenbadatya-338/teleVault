@@ -6,7 +6,13 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -141,8 +147,13 @@ fun DriveScreen(
     onBatchMove: (List<MediaItemEntity>) -> Unit = {},
     onBatchFavorite: (List<MediaItemEntity>) -> Unit = {},
     onBatchDelete: (List<MediaItemEntity>) -> Unit = {},
+    gridColumns: Int = 2,
+    onGridColumnsChange: (Int) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val haptic = LocalHapticFeedback.current
+    var currentColumns by remember(gridColumns) { androidx.compose.runtime.mutableIntStateOf(gridColumns.coerceIn(2, 4)) }
+    var pinchAccum by remember { androidx.compose.runtime.mutableFloatStateOf(1f) }
     var showCreateFolderDialog by remember { mutableStateOf(false) }
     var folderActionTarget by remember { mutableStateOf<DriveFolderEntity?>(null) }
     var renameFolderTarget by remember { mutableStateOf<DriveFolderEntity?>(null) }
@@ -380,12 +391,38 @@ fun DriveScreen(
                     onAction = {}
                 )
             } else if (isGridView) {
-                BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-                    val columns = when {
-                        maxWidth >= 840.dp -> 4
-                        maxWidth >= 600.dp -> 3
-                        else -> 2
-                    }
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(currentColumns) {
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false)
+                                pinchAccum = 1f
+                                do {
+                                    val event = awaitPointerEvent()
+                                    if (event.changes.count { it.pressed } >= 2) {
+                                        val zoom = event.calculateZoom()
+                                        if (zoom != 1f) {
+                                            pinchAccum *= zoom
+                                            if (pinchAccum > 1.24f && currentColumns > 2) {
+                                                currentColumns -= 1
+                                                onGridColumnsChange(currentColumns)
+                                                pinchAccum = 1f
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            } else if (pinchAccum < 0.80f && currentColumns < 4) {
+                                                currentColumns += 1
+                                                onGridColumnsChange(currentColumns)
+                                                pinchAccum = 1f
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            }
+                                            event.changes.forEach { if (it.pressed) it.consume() }
+                                        }
+                                    }
+                                } while (event.changes.any { it.pressed })
+                            }
+                        }
+                ) {
+                    val columns = currentColumns.coerceIn(2, 4)
                     val rows = folderItems.chunked(columns)
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),

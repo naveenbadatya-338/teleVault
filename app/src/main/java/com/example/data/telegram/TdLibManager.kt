@@ -12,6 +12,7 @@ import com.example.data.model.SplitPartMeta
 import com.example.data.model.TelegramUserProfile
 import com.example.util.FileHelpers
 import com.example.util.VaultCrypto
+import com.example.util.VaultLogger
 import io.github.tdlibandroid.ktx.TdClient
 import io.github.tdlibandroid.ktx.TdException
 import kotlinx.coroutines.CoroutineScope
@@ -885,6 +886,20 @@ class TdLibManager(
                 val file = client.send(TdApi.DownloadFile(fileId, priority, 0L, 0L, false))
                 handleFileUpdated(file)
             }.onFailure {
+                VaultLogger.log(TAG, "Download request failed for fileId=$fileId", it)
+            }
+        }
+    }
+
+    fun cancelFileDownload(fileId: Int) {
+        if (fileId <= 0) return
+        scope.launch {
+            runCatching {
+                requireClient().send(TdApi.CancelDownloadFile(fileId, false))
+            }
+            _downloadStates.update { it - fileId }
+        }
+    }
                 Log.w(TAG, "Download request failed for file $fileId: ${it.message}")
             }
         }
@@ -1106,6 +1121,15 @@ class TdLibManager(
                 }
                 if (item.telegramFileId == file.id) {
                     database.mediaItemDao().updateLocalFilePath(file.id, localPath)
+                    if (total > 2L * 1024L * 1024L) {
+                        UploadForegroundService.updateDownloadNotification(
+                            context = context,
+                            fileName = item.displayName,
+                            bytesDownloaded = downloaded,
+                            totalBytes = total,
+                            isCompleted = true
+                        )
+                    }
                     if (item.isImage && item.thumbnailFileId == 0) {
                         database.mediaItemDao().updateLocalThumbnailPath(file.id, localPath)
                     } else if (item.isVideo && item.localThumbnailPath.isNullOrBlank()) {
